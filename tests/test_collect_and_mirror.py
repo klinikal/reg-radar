@@ -104,7 +104,7 @@ class Stub:
                 self._send(404)
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=lambda: self.server.serve_forever(poll_interval=0.01), daemon=True).start()
         self.base = f"http://127.0.0.1:{self.server.server_port}"
 
     @property
@@ -239,7 +239,33 @@ def test_snapshot_is_one_consistent_file_that_passes_integrity(tmp_path):
     assert not cam.integrity_ok(str(tmp_path / "bad.db"))
 
 
-# --- whole runs ---------------------------------------------------------------------------
+# --- the search index is dropped from the stored state, and rebuilt on demand -------------
+
+def test_snapshot_empties_the_search_index_and_rebuild_restores_it(tmp_path):
+    from scripts.rebuild_fts_index import rebuild
+
+    db = tmp_path / "live.db"
+    engine = init_db(str(db))
+    upsert_regulator(engine, {"id": "se-fi", "name": "FI", "jurisdiction": "se"})
+    now = datetime.now(timezone.utc)
+    for i in range(3):
+        insert_item(engine, Item(id=f"i{i}", regulator_id="se-fi", source_label="news", title=f"Title {i}",
+                                 url=f"https://x.example/{i}", published_at=now, fetched_at=now, date_inferred=False,
+                                 language="en", content_snippet="s", source_type="rss", raw_content="body " * 400))
+    assert engine.connect().exec_driver_sql("SELECT count(*) FROM items_fts").scalar() == 3
+    out = tmp_path / "snap.db"
+    cam.snapshot(str(db), str(out))
+    c = sqlite3.connect(out)
+    assert c.execute("SELECT count(*) FROM items_fts").fetchone()[0] == 0
+    assert c.execute("SELECT count(*) FROM items").fetchone()[0] == 3     # what the mirror reads is untouched
+    assert cam.integrity_ok(str(out)) and out.stat().st_size < db.stat().st_size
+    c.close()
+    restored = init_db(str(out))
+    assert rebuild(restored, dry_run=False) == 3                          # the documented rebuild restores search
+    assert restored.connect().exec_driver_sql("SELECT count(*) FROM items_fts WHERE items_fts MATCH 'body'").scalar() == 3
+
+
+# --- whole runs (collection and mirror mocked; the mirror has its own tests) ---------------
 
 def _fake_collect(db_path, modules_path, work):
     """Stands in for the collector's --once pass (the adapters are tested
@@ -257,119 +283,122 @@ def _fake_collect(db_path, modules_path, work):
     engine.dispose()
 
 
+class FakeMirror:
+    """Replaces regradar.mirror.run: records each call, writes nothing."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, args):
+        self.calls.append(args)
+        return {"items": {"source": 1, "written": 1, "deleted": 0}}, [], None
+
+
 @pytest.fixture
-def pg_env(monkeypatch):
-    url = os.environ.get("REGRADAR_TEST_POSTGRES_URL")
-    if not url:
-        pytest.skip("REGRADAR_TEST_POSTGRES_URL is not set: the mirror step needs a reachable Postgres")
-    import psycopg
+def fake(monkeypatch, stub):
+    from regradar import mirror
 
-    try:
-        psycopg.connect(url, connect_timeout=3).close()
-    except Exception:
-        pytest.skip("REGRADAR_TEST_POSTGRES_URL is set but the server is unreachable")
-    schema = f"radar_test_{uuid.uuid4().hex[:8]}"
-    monkeypatch.setenv(cam.MIRROR_URL_ENV, url)
-    yield url, schema
-    with psycopg.connect(url, autocommit=True) as c:
-        c.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+    m = FakeMirror()
+    monkeypatch.setattr(mirror, "run", m)
+    monkeypatch.setattr(cam, "_collect", _fake_collect)
+    env = {"STATE_URL": stub.url, "STATE_TOKEN": TOKEN, cam.MIRROR_URL_ENV: "postgresql://unused"}
+    return m, env
 
 
-def _count(url, schema):
-    import psycopg
-
-    with psycopg.connect(url) as c:
-        return c.execute(f'SELECT count(*) FROM "{schema}".items').fetchone()[0]
-
-
-def _args(schema, *extra):
-    ns = cam.argparse.Namespace(jurisdictions="se", schema=schema, dry_run=False, allow_empty_state=False,
+def _args(schema="radar", *extra, jurisdictions="se"):
+    ns = cam.argparse.Namespace(jurisdictions=jurisdictions, schema=schema, dry_run=False, allow_empty_state=False,
                                 blocked_warn_runs=3)
     for e in extra:
         setattr(ns, e, True)
     return ns
 
 
-def _env(stub):
-    return {"STATE_URL": stub.url, "STATE_TOKEN": TOKEN, cam.MIRROR_URL_ENV: os.environ[cam.MIRROR_URL_ENV]}
+def _unzip(gz_bytes, tmp_path):
+    p = tmp_path / "x.db"
+    p.write_bytes(gzip.decompress(gz_bytes))
+    return str(p)
 
 
-def test_two_runs_second_adds_only_new_items_and_state_round_trips(pg_env, stub, monkeypatch, capsys):
-    url, schema = pg_env
-    monkeypatch.setattr(cam, "_collect", _fake_collect)
-    env = _env(stub)
-    assert cam.run(_args(schema), env) == 1                          # no state, no --allow-empty-state: refused
+def _writes(stub):
+    return [r for r in stub.requests if r[0] in ("PUT", "POST", "DELETE")]
+
+
+def test_two_runs_state_round_trips_and_the_second_starts_from_it(fake, stub, tmp_path, capsys):
+    m, env = fake
+    assert cam.run(_args(), env) == 1                                 # no state, no --allow-empty-state: refused
     assert stub.objects == {}
-    assert cam.run(_args(schema, "allow_empty_state"), env) == 0
-    assert _count(url, schema) == 1
+    assert cam.run(_args("radar", "allow_empty_state"), env) == 0
     first = stub.objects[stub.key()]
-    assert cam.integrity_ok(_write(first)) and len(stub.objects) == 1   # no dated copy: nothing to keep yet
-    assert cam.run(_args(schema), env) == 0                           # second run starts from the stored state
-    assert _count(url, schema) == 2
-    names = sorted(k.rsplit("/", 1)[1] for k in stub.objects)
-    assert names == sorted(["reg_radar.db.gz", f"reg_radar-{datetime.now(timezone.utc):%Y%m%d}.db.gz"])
-    assert stub.objects[stub.key(f"reg_radar-{datetime.now(timezone.utc):%Y%m%d}.db.gz")] == first   # previous kept
+    assert cam.integrity_ok(_unzip(first, tmp_path)) and len(stub.objects) == 1   # no dated copy yet
+    assert cam.run(_args(), env) == 0
+    restored = sqlite3.connect(_unzip(stub.objects[stub.key()], tmp_path))
+    assert restored.execute("SELECT count(*) FROM items").fetchone()[0] == 2      # the second run built on the first
+    dated = stub.key(f"reg_radar-{datetime.now(timezone.utc):%Y%m%d}.db.gz")
+    assert stub.objects[dated] == first                               # the previous state was kept
+    assert [bool(getattr(a, "dry_run")) for a in m.calls] == [True, False] * 2   # dry run first, then live
+    assert "--allow-delete" not in " ".join(str(v) for a in m.calls for v in vars(a).values())
     out = capsys.readouterr().out
     assert "| se-fi | 1 |" in out and "State size" in out and TOKEN not in out
 
 
-def _write(gz_bytes, tmp=[]):
-    import tempfile
-
-    d = tempfile.mkdtemp()
-    p = os.path.join(d, "x.db")
-    open(p, "wb").write(gzip.decompress(gz_bytes))
-    return p
-
-
-def test_dry_run_writes_nothing_outside(pg_env, stub, monkeypatch):
-    url, schema = pg_env
-    monkeypatch.setattr(cam, "_collect", _fake_collect)
-    env = _env(stub)
-    assert cam.run(_args(schema, "allow_empty_state"), env) == 0
-    before = dict(stub.objects)
-    puts = len([r for r in stub.requests if r[0] in ("PUT", "POST", "DELETE")])
-    assert cam.run(_args(schema, "dry_run"), env) == 0
-    assert stub.objects == before and len([r for r in stub.requests if r[0] in ("PUT", "POST", "DELETE")]) == puts
-    assert _count(url, schema) == 1                                   # the dry run did not mirror its new item
+def test_dry_run_makes_no_external_write(fake, stub):
+    m, env = fake
+    assert cam.run(_args("radar", "allow_empty_state"), env) == 0
+    before, writes = dict(stub.objects), len(_writes(stub))
+    assert cam.run(_args("radar", "dry_run"), env) == 0
+    assert stub.objects == before and len(_writes(stub)) == writes
+    assert [a.dry_run for a in m.calls][-1] is True                    # the last mirror call was a dry run
 
 
-def test_a_newer_state_stops_the_run_before_upload(pg_env, stub, monkeypatch):
-    url, schema = pg_env
-    env = _env(stub)
-    monkeypatch.setattr(cam, "_collect", _fake_collect)
-    assert cam.run(_args(schema, "allow_empty_state"), env) == 0
+def test_a_newer_state_stops_the_run_before_upload_and_before_the_live_mirror(fake, stub):
+    m, env = fake
+    assert cam.run(_args("radar", "allow_empty_state"), env) == 0
+    live_before = sum(1 for a in m.calls if not a.dry_run)
 
     def collect_then_someone_else_writes(db, modules, work):
         _fake_collect(db, modules, work)
         stub.objects[stub.key()] = b"someone else's newer state"
         stub.versions[stub.key()] += 1
 
-    monkeypatch.setattr(cam, "_collect", collect_then_someone_else_writes)
-    assert cam.run(_args(schema), env) == cam.EXIT_CONFLICT
+    cam_collect = cam._collect
+    cam._collect = collect_then_someone_else_writes
+    try:
+        assert cam.run(_args(), env) == cam.EXIT_CONFLICT
+    finally:
+        cam._collect = cam_collect
     assert stub.objects[stub.key()] == b"someone else's newer state"
-    assert _count(url, schema) == 1                                   # nor was the mirror written
+    assert sum(1 for a in m.calls if not a.dry_run) == live_before
 
 
-def test_a_corrupt_download_is_refused(pg_env, stub, monkeypatch):
-    url, schema = pg_env
-    monkeypatch.setattr(cam, "_collect", _fake_collect)
+def test_a_corrupt_download_is_refused_before_collecting(fake, stub, monkeypatch):
+    m, env = fake
     stub.objects[stub.key()] = gzip.compress(b"this is not sqlite" * 500)
     stub.versions[stub.key()] = 1
-    assert cam.run(_args(schema), _env(stub)) == 1
-    assert _count_missing(url, schema)
+    monkeypatch.setattr(cam, "_collect", lambda *a: pytest.fail("must not collect on a corrupt state"))
+    assert cam.run(_args(), env) == 1 and m.calls == []
 
 
-def _count_missing(url, schema):
-    import psycopg
+def test_a_failed_collection_uploads_nothing(fake, stub, monkeypatch):
+    m, env = fake
+    monkeypatch.setattr(cam, "_collect", lambda db, mod, work: init_db(db).dispose())   # no run row written
+    assert cam.run(_args("radar", "allow_empty_state"), env) == 1
+    assert stub.objects == {} and m.calls == []
 
-    with psycopg.connect(url) as c:
-        return c.execute("SELECT count(*) FROM information_schema.schemata WHERE schema_name = %s", (schema,)).fetchone()[0] == 0
+
+def test_an_oversize_state_is_refused_with_the_numbers_and_touches_nothing(fake, stub, capsys):
+    m, env = fake
+    assert cam.run(_args("radar", "allow_empty_state"), env) == 0
+    before = dict(stub.objects)
+    writes = len(_writes(stub))
+    mirror_calls = len(m.calls)
+    assert cam.run(_args(), {**env, "STATE_MAX_BYTES": "100"}) == cam.EXIT_TOO_LARGE
+    err = capsys.readouterr().err
+    assert "STATE_MAX_BYTES is 100" in err and "bytes but" in err and "narrow COLLECT_JURISDICTIONS" in err
+    assert stub.objects == before and len(_writes(stub)) == writes and len(m.calls) == mirror_calls
 
 
 def test_a_misspelt_country_fails_before_anything_is_downloaded(stub, capsys):
-    args = _args("radar_test_x")
-    args.jurisdictions = "sweeden"
+    args = _args(jurisdictions="sweeden")
     assert cam.run(args, {"STATE_URL": stub.url, "STATE_TOKEN": TOKEN, cam.MIRROR_URL_ENV: "x"}) == 1
     assert "did you mean `se`" in capsys.readouterr().err and stub.requests == []
 
@@ -388,8 +417,38 @@ def test_collect_uses_the_collectors_own_once_path(tmp_path, monkeypatch):
         seen["argv"] = list(collector_main.sys.argv)
 
     monkeypatch.setattr(collector_main, "run_collection_locked", spy)
-    for k in ("DB_PATH", "MODULES_PATH", "ARTEFACTS_DIR"):
-        monkeypatch.setenv(k, "")
     cam._collect(str(tmp_path / "reg_radar.db"), str(modules), str(tmp_path))
     assert seen["argv"] == ["collector", "--once"]
     assert seen["ids"] == ["amla", "eba", "eiopa", "esma", "se-fi"]
+
+
+# --- the one end-to-end test: a real mirror into the test Postgres ---------------------------
+
+def test_end_to_end_with_a_real_mirror(stub, monkeypatch):
+    url = os.environ.get("REGRADAR_TEST_POSTGRES_URL")
+    if not url:
+        pytest.skip("REGRADAR_TEST_POSTGRES_URL is not set: the end-to-end test needs a reachable Postgres")
+    import psycopg
+
+    try:
+        psycopg.connect(url, connect_timeout=3).close()
+    except Exception:
+        pytest.skip("REGRADAR_TEST_POSTGRES_URL is set but the server is unreachable")
+    schema = f"radar_test_{uuid.uuid4().hex[:8]}"
+    monkeypatch.setenv(cam.MIRROR_URL_ENV, url)
+    monkeypatch.setattr(cam, "_collect", _fake_collect)
+    env = {"STATE_URL": stub.url, "STATE_TOKEN": TOKEN, cam.MIRROR_URL_ENV: url}
+    try:
+        assert cam.run(_args(schema, "allow_empty_state"), env) == 0
+        assert cam.run(_args(schema), env) == 0
+
+        def count():
+            with psycopg.connect(url) as c:
+                return c.execute(f'SELECT count(*) FROM "{schema}".items').fetchone()[0]
+
+        assert count() == 2                                            # the second run added only its new item
+        with psycopg.connect(url) as c:
+            assert c.execute(f'SELECT count(*) FROM "{schema}".regulators WHERE mirrored').fetchone()[0] == 2
+    finally:
+        with psycopg.connect(url, autocommit=True) as c:
+            c.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')

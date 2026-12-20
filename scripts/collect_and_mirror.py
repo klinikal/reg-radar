@@ -22,7 +22,9 @@ temporary directory.
 Environment (never printed): STATE_URL, STATE_TOKEN (the object URL and a
 bearer token), MIRROR_DATABASE_URL (the Postgres URL, read from the variable
 by regradar.mirror, never built from parts), STATE_KEEP_DAYS (dated copies
-kept, default 14), STATE_WRITE_METHOD (override of the write method).
+kept, default 14), STATE_MAX_BYTES (refuse to upload a larger gzipped state;
+default 49,000,000, just under Supabase's 50 MB free-plan limit), STATE_WRITE_METHOD
+(override of the write method).
 """
 import argparse
 import gzip
@@ -50,11 +52,18 @@ MIRROR_URL_ENV = "MIRROR_DATABASE_URL"
 BLOCKED_WARN_RUNS = 3
 PRUNE_WINDOW_DAYS = 8
 EXIT_CONFLICT = 3
+EXIT_TOO_LARGE = 4
+# Just under Supabase's 50 MB free-plan file size limit (50 * 1000 * 1000 bytes).
+DEFAULT_STATE_MAX_BYTES = 49_000_000
 
 
 class StateError(Exception):
     """A state-store failure. Messages carry the HTTP status and what was
     being done, never the URL, a header or the token."""
+
+
+class StateTooLarge(StateError):
+    """The gzipped state exceeds STATE_MAX_BYTES; nothing was uploaded."""
 
 
 class StateConflict(StateError):
@@ -217,15 +226,22 @@ def integrity_ok(path: str) -> bool:
 def snapshot(db_path: str, out_path: str) -> None:
     """Checkpoint the WAL, then write a consistent single-file copy with
     SQLite's backup API (no -wal or -shm companion, safe to upload and to
-    hand to the mirror)."""
+    hand to the mirror). The copy's full-text search index (`items_fts`) is
+    emptied and the file vacuumed: it duplicates the text of `items`, the
+    collector never reads it, and it is rebuilt from `items` by
+    `scripts/rebuild_fts_index.py` (needed only to search a restored copy).
+    The mirror reads `items` and the other tables, not the index."""
     src = sqlite3.connect(db_path)
     try:
         src.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         dst = sqlite3.connect(out_path)
         try:
             src.backup(dst)
-            dst.execute("PRAGMA journal_mode=DELETE")
+            if dst.execute("SELECT 1 FROM sqlite_master WHERE name = 'items_fts'").fetchone():
+                dst.execute("DELETE FROM items_fts")
             dst.commit()
+            dst.execute("VACUUM")
+            dst.execute("PRAGMA journal_mode=DELETE")
         finally:
             dst.close()
     finally:
@@ -411,6 +427,14 @@ def run(args, env=os.environ) -> int:
             print("collect-and-mirror: integrity_check failed on the snapshot; nothing uploaded.", file=sys.stderr)
             return 1
         payload = gz(snap)
+        limit = int(env.get("STATE_MAX_BYTES") or DEFAULT_STATE_MAX_BYTES)
+        if len(payload) > limit:
+            raise StateTooLarge(
+                f"the gzipped state is {len(payload):,} bytes but STATE_MAX_BYTES is {limit:,}; nothing was uploaded "
+                "or mirrored and the stored state is untouched. Options: narrow COLLECT_JURISDICTIONS (fewer "
+                "regulators, smaller state); raise the store's file size limit (Supabase: Storage settings, or a "
+                "paid plan) and STATE_MAX_BYTES with it; or use an object store without that limit."
+            )
 
         # 5. mirror: dry-run first (counts into the summary), then live
         mirror_text = "(no mirror target in this dry run)"
@@ -453,6 +477,9 @@ def run(args, env=os.environ) -> int:
     except StateConflict as e:
         print(f"collect-and-mirror: {e}", file=sys.stderr)
         return EXIT_CONFLICT
+    except StateTooLarge as e:
+        print(f"collect-and-mirror: {e}", file=sys.stderr)
+        return EXIT_TOO_LARGE
     except StateError as e:
         print(f"collect-and-mirror: {e}", file=sys.stderr)
         return 1
