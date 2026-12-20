@@ -72,6 +72,7 @@ names exactly which files it was written from.
 ## Jobs
 
 - [Source Health Nightly](content/job-source-health-nightly.md) — `.github/workflows/source-health-nightly.yml`
+- [Collect and Mirror](content/job-collect-and-mirror.md) — `.github/workflows/collect-and-mirror.yml`, `scripts/collect_and_mirror.py`
 - [Publish Dataset](content/job-publish-dataset.md) — `.github/workflows/publish-dataset.yml`
 
 ## Runbooks
