@@ -754,7 +754,7 @@ class ModuleStateRow(Base):
     __tablename__ = "module_state"
 
     regulator_id = Column(String, primary_key=True)
-    module_id = Column(String)       # the modules.yaml entry that selected it ("eu/*", "uk-fca")
+    module_id = Column(String)       # the modules.yaml entry that selected it ("se", "uk-fca")
     on_enable = Column(String)       # new_only | backfill_from | backfill_all
     enabled = Column(Boolean, default=True)
     collect_from = Column(DateTime, nullable=True)

@@ -17,7 +17,7 @@ EU member states list `parents: [eu]`. EEA-EFTA states Iceland (`is`) and Norway
 
 The UAE (`ae`) models a federal/free-zone split: `ae` is the federal (onshore) jurisdiction; `ae-dubai` (Dubai emirate, VARA), `ae-difc` (DIFC free zone, DFSA), and `ae-adgm` (ADGM free zone, FSRA) all list `parents: [ae]` as flat siblings of each other, deliberately not parent/child of one another, because the free zones are carved out of both federal and emirate law.
 
-`intl` (international standard-setting bodies, e.g. FATF) is a standalone root with no parent or child edges: its standards bind nobody directly, so it is not modelled as an ancestor of any jurisdiction. Profiles opt into it explicitly (e.g. `jurisdictions: [eu/*, intl]`).
+`intl` (international standard-setting bodies, e.g. FATF) is a standalone root with no parent or child edges: its standards bind nobody directly, so it is not modelled as an ancestor of any jurisdiction. Profiles opt into it explicitly (e.g. `jurisdictions: [eu, intl]`).
 
 ## Inputs
 

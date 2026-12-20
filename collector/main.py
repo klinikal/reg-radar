@@ -135,7 +135,7 @@ def _log_backfill_route(reg: dict, on_enable: str) -> None:
 
 
 # ASSUMPTION: enable state is per *regulator*, not per modules.yaml entry.
-# A wildcard like `eu/*` enables 30 regulators, and a regulator added to the
+# One entry (a country, or `*`) can enable many regulators, and a regulator added to the
 # registry later must get its own transition rather than inheriting the
 # wildcard's original enable date.
 def apply_on_enable(engine, regulators: list[dict]) -> None:
