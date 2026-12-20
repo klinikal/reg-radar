@@ -4,6 +4,8 @@ All notable changes to reg-radar are documented here, grouped by day. Entries ar
 
 ## 2026-12-20
 
+**The operator skill now covers the Postgres mirror** — how to run it safely on a restored copy, set its scope, read its refusals, and tell from the target what was mirrored and when.
+
 **Choosing jurisdictions is now a documented setup step** — the README's Quick start and the onboarding skill explain the two independent settings: what is collected (`reg-radar setup`, stored in `config/modules.yaml`) and what is mirrored to Postgres (`config/mirror.yaml`).
 
 **The Postgres mirror can be limited to the jurisdictions you enable** (#227) — set `jurisdictions`, `regulators` and `exclude_regulators` in `config/mirror.yaml` (or pass `--jurisdiction`, `--regulator`, `--exclude-regulator`) and only those regulators' items, labels, classifications and artefact rows are copied, which keeps a small hosted database small. Switching a jurisdiction on later copies it in full; switching one off removes its items and needs `--allow-delete`. An unknown jurisdiction or regulator is an error that lists the known ones. The `regulators` table always lists every regulator with a `mirrored` flag; an existing mirror gains the column on its next run.
