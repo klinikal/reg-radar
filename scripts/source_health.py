@@ -10,6 +10,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import subprocess
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -243,7 +244,7 @@ def capture(regulator: dict, source: dict, cfg: dict, dry_run: bool = False) -> 
 
 
 def check_source(regulator: dict, source: dict, cfg: dict, warnings: list | None = None,
-                  items_out: list | None = None) -> str | None:
+                  items_out: list | None = None, blocked_out: list | None = None) -> str | None:
     """Live equivalent of the offline contract test: fetches the source and
     runs the same assertions the fixture test does, plus the staleness
     assertion. Returns None on success, else a string describing the
@@ -255,12 +256,17 @@ def check_source(regulator: dict, source: dict, cfg: dict, warnings: list | None
 
     Pass a list as `items_out` to also collect the parsed items on success -
     check_detail_page's caller uses this to get a real article URL to probe
-    without a second feed fetch."""
+    without a second feed fetch.
+
+    Pass a list as `blocked_out` to learn that a failure was a WAF block or
+    bot challenge rather than an ordinary error: it gets an entry then."""
     try:
         content = fetch_raw(regulator, source, cfg)
         items = parse_fixture(source, regulator["id"], content)
         assert_contract(items)
     except Exception as e:
+        if blocked_out is not None and isinstance(e, BlockedFetchError):
+            blocked_out.append(True)
         return str(e)
     if items_out is not None:
         items_out.extend(items)
@@ -412,13 +418,20 @@ def close_issue_if_open(regulator_id: str, source_label: str) -> bool:
 
 def run_all_checks(regulators: list[dict], cfg: dict, file_issues: bool = True,
                     warnings: dict | None = None,
-                    report_failures: list | None = None) -> dict[str, str | None]:
+                    report_failures: list | None = None,
+                    issue_regulators: set[str] | None = None,
+                    blocked: set | None = None) -> dict[str, str | None]:
     """Runs check_source() for every enabled source and, when file_issues is
     True, opens/updates an issue per failure and closes any that recovered.
     Returns {"regulator_id/source_label": error_or_None}.
 
     Pass a dict as `warnings` to also collect non-failing staleness
-    warnings, keyed the same way."""
+    warnings, keyed the same way. Pass a set as `blocked` to collect the keys
+    whose failure was a block or challenge.
+
+    `issue_regulators` narrows filing to those regulator ids (None = every
+    regulator). A source outside it is still checked and returned, just never
+    filed, updated or closed."""
     results: dict[str, str | None] = {}
     detail_checked: set[str] = set()
     if file_issues:
@@ -437,11 +450,16 @@ def run_all_checks(regulators: list[dict], cfg: dict, file_issues: bool = True,
             and regulator["id"] not in detail_checked
         )
         items_out: list = [] if wants_detail_check else None
-        error = check_source(regulator, source, cfg, warnings=source_warnings, items_out=items_out)
+        blocked_flag: list = []
+        extra = {"blocked_out": blocked_flag} if blocked is not None else {}
+        error = check_source(regulator, source, cfg, warnings=source_warnings, items_out=items_out, **extra)
         results[key] = error
+        if blocked is not None and blocked_flag:
+            blocked.add(key)
+        files_here = file_issues and (issue_regulators is None or regulator["id"] in issue_regulators)
         if warnings is not None and source_warnings:
             warnings[key] = source_warnings
-        if file_issues:
+        if files_here:
             reported = (open_or_update_issue(regulator["id"], source["label"], error) if error
                         else close_issue_if_open(regulator["id"], source["label"]))
             if not reported and report_failures is not None:
@@ -453,7 +471,7 @@ def run_all_checks(regulators: list[dict], cfg: dict, file_issues: bool = True,
             candidate_urls = _detail_probe_candidates(items_out)
             detail_error = check_detail_page_sample(regulator, source, candidate_urls, cfg)
             results[detail_key] = detail_error
-            if file_issues:
+            if files_here:
                 reported = (open_or_update_issue(regulator["id"], "detail_page", detail_error) if detail_error
                             else close_issue_if_open(regulator["id"], "detail_page"))
                 if not reported and report_failures is not None:
@@ -461,9 +479,81 @@ def run_all_checks(regulators: list[dict], cfg: dict, file_issues: bool = True,
     return results
 
 
+def resolve_issue_scope(spec: str | None, regulators: list[dict],
+                        jurisdictions_path: str | None = None) -> set[str] | None:
+    """Turns the SOURCE_HEALTH_ISSUE_SCOPE text into the regulator ids whose
+    failures may open, update and close issues. Returns None for "every
+    regulator" (`*`) and an empty set for no scope.
+
+    Entries are comma- or whitespace-separated and take the same form as
+    modules.yaml ids (`gb/*`, `eu/*`, `se-fi`), resolved by the collector's own
+    module resolver rather than a second matcher, so a jurisdiction wildcard
+    includes its descendants exactly as it does for collection. An id or
+    jurisdiction the registry does not know raises ModulesConfigError: a typo
+    in the variable should fail the job, not silently file nothing."""
+    entries = [e for e in re.split(r"[,\s]+", spec or "") if e]
+    if not entries:
+        return set()
+    if "*" in entries:
+        return None
+    from regradar.registry import _resolve_modules
+    doc = {"version": 1, "defaults": {}, "modules": [{"id": e} for e in dict.fromkeys(entries)]}
+    path = jurisdictions_path or os.getenv("JURISDICTIONS_PATH", "config/jurisdictions.yaml")
+    return {reg["id"] for reg in _resolve_modules(regulators, doc, path, "SOURCE_HEALTH_ISSUE_SCOPE")}
+
+
+def render_report(results: dict[str, str | None], warnings: dict[str, list[str]], blocked: set[str],
+                  filed: set[str] | None, issues_on: bool) -> str:
+    """Compact Markdown: counts, then one table of every failed, warned and
+    blocked source with its reason and whether it files an issue."""
+    failed = {k: v for k, v in results.items() if v and k not in blocked}
+    blocked_rows = {k: results[k] for k in results if results[k] and k in blocked}
+    if not issues_on:
+        scope_note = "no issues are filed (no issue scope set)"
+    elif filed is None:
+        scope_note = "issues are filed for every source (scope `*`)"
+    else:
+        scope_note = f"issues are filed for {len(filed)} regulators in scope"
+    lines = [
+        "## Source health",
+        "",
+        f"{len(results)} checked, {len(failed)} failed, {len(blocked_rows)} blocked, "
+        f"{len(warnings)} warned; {scope_note}.",
+    ]
+    rows: list[tuple[str, str, str]] = []
+    rows += [(k, "failed", v) for k, v in failed.items()]
+    rows += [(k, "blocked", v) for k, v in blocked_rows.items()]
+    rows += [(k, "warned", "; ".join(w)) for k, w in warnings.items()]
+    if rows:
+        lines += ["", "| Source | Status | Reason | Issue |", "| --- | --- | --- | --- |"]
+        for key, status, reason in sorted(rows):
+            in_scope = issues_on and status != "warned" and (filed is None or key.split("/")[0] in filed)
+            reason = " ".join(reason.split()).replace("|", "\\|")[:300]
+            lines.append(f"| {key} | {status} | {reason} | {'filed' if in_scope else 'summary only'} |")
+    return "\n".join(lines) + "\n"
+
+
+def write_report(text: str) -> None:
+    """Appends to the job summary when GITHUB_STEP_SUMMARY names a file,
+    otherwise prints to stdout (local runs)."""
+    path = os.getenv("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(text)
+    else:
+        print(text)
+
+
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Check every enabled source's live health and file/update/close GitHub issues for failures.",
+        description="Check every enabled source's live health and report it; file/update/close GitHub issues "
+                    "only for the regulators in --issue-scope.",
+    )
+    parser.add_argument(
+        "--issue-scope", default=os.getenv("SOURCE_HEALTH_ISSUE_SCOPE", ""),
+        help="Regulators whose failures open, update and close issues, in the modules.yaml form "
+             "(gb/*, eu/*, se-fi), comma or space separated; * for all. Default: $SOURCE_HEALTH_ISSUE_SCOPE; "
+             "empty files nothing.",
     )
     parser.add_argument(
         "--no-file-issues", action="store_true",
@@ -482,8 +572,13 @@ def main(argv=None) -> int:
     cfg = load_config()
     warnings: dict[str, list[str]] = {}
     report_failures: list[str] = []
-    results = run_all_checks(regulators, cfg, file_issues=not args.no_file_issues,
-                              warnings=warnings, report_failures=report_failures)
+    blocked: set[str] = set()
+    filed = resolve_issue_scope(args.issue_scope, regulators)
+    issues_on = not args.no_file_issues and filed != set()
+    results = run_all_checks(regulators, cfg, file_issues=issues_on,
+                              warnings=warnings, report_failures=report_failures,
+                              issue_regulators=filed, blocked=blocked)
+    write_report(render_report(results, warnings, blocked, filed, issues_on))
 
     failures = {k: v for k, v in results.items() if v}
     logger.info(

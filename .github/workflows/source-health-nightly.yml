@@ -6,6 +6,9 @@ name: source-health-nightly
     - cron: "0 3 * * *"
   workflow_dispatch: {}
 
+# GitHub Actions takes fixed access levels here, with no expression syntax, so
+# `issues: write` cannot be switched on by SOURCE_HEALTH_ISSUE_SCOPE. It is
+# only used when that variable is non-empty.
 permissions:
   issues: write
   contents: read
@@ -43,4 +46,7 @@ jobs:
           REGULATORS_PATH: config/regulators
           FLARESOLVERR_URL: http://localhost:8191
           GH_TOKEN: ${{ github.token }}
+          # Regulators whose failures open/update/close issues (gb/*, eu/*,
+          # se-fi; * for all). Empty or unset: no issues, summary only.
+          SOURCE_HEALTH_ISSUE_SCOPE: ${{ vars.SOURCE_HEALTH_ISSUE_SCOPE }}
         run: python -m scripts.source_health

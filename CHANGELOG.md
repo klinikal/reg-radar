@@ -4,6 +4,8 @@ All notable changes to reg-radar are documented here, grouped by day. Entries ar
 
 ## 2026-12-20
 
+**The nightly source check no longer files an issue for every failing source** (#233) — now that you collect only the jurisdictions you enable, most of those issues were about sources nobody had switched on. The check still covers the whole registry and now writes a table of failed, blocked and warned sources, with the reason, to each run's summary page. It files, updates and closes issues only for the regulators named in the repository variable `SOURCE_HEALTH_ISSUE_SCOPE`, written like the module list (`gb/*`, `eu/*`, `se-fi`); empty means none, and `*` restores the old behaviour. Exit codes and crash behaviour are unchanged. The workflow still declares `issues: write`, since Actions cannot make a permission depend on a variable.
+
 **pypdf is updated to 6.21.4** — picks up upstream security fixes for malformed PDFs (bounded xref and page-attribute handling, a loop fix when cloning objects), in the direct pin and all three hashed lockfiles.
 
 **The operator skill now covers the Postgres mirror** — how to run it safely on a restored copy, set its scope, read its refusals, and tell from the target what was mirrored and when.

@@ -46,6 +46,17 @@ gets an issue filed for it).
 (`close_issue_if_open()`). Issues are found/deduplicated by title
 (`source-health: <regulator>/<source> failing`) and the `source-health` label.
 
+`python -m scripts.source_health` files issues only for the regulators in the issue scope
+(`--issue-scope`, default `$SOURCE_HEALTH_ISSUE_SCOPE`): comma- or space-separated entries in
+the `modules.yaml` form (`gb/*`, `eu/*`, `se-fi`), resolved by the collector's own
+`_resolve_modules`, so a jurisdiction includes its descendants. `*` means every regulator;
+empty or unset means none, which is the default. An unknown id raises
+`ModulesConfigError` and fails the run. `--no-file-issues` files nothing whatever the scope.
+Every run, in or out of scope, ends with a Markdown report (counts, then one table of
+failed, blocked and warned sources with the reason and whether an issue is filed),
+appended to the file named by `GITHUB_STEP_SUMMARY` or printed to stdout when that is unset.
+Exit codes are unchanged.
+
 For a regulator with `detail_selector` configured (issue #17/#109), once its feed check
 succeeds on an `rss` source, `run_all_checks()` also calls `check_detail_page()` once per
 regulator - never per source - using that source's first parsed item's `url` as the article to
@@ -80,7 +91,8 @@ where the automated tracking itself is broken and a human is the only backstop l
   FlareSolverr URL - a source's own `timeout`/`retries` (see `_template.yaml`) wins over
   these defaults when set.
 - Env vars `STALENESS_WARN_DAYS` (default 90), `STALENESS_ERROR_DAYS` (default 365).
-- `gh` CLI, authenticated, for issue read/create/comment/close.
+- `SOURCE_HEALTH_ISSUE_SCOPE` (see above) and `GITHUB_STEP_SUMMARY` (set by Actions).
+- `gh` CLI, authenticated, for issue read/create/comment/close, only when a scope is set.
 
 ## Outputs and side effects
 
