@@ -44,7 +44,7 @@ The `Taxonomy` class exposes: `version()`, `axes()` (list of axis ids),
 `parents`, insertion-ordered, no duplicates, unknown ids simply have no
 ancestors), `descendants(jurisdiction_id)` (reverse of `ancestors()`, built
 by walking every known jurisdiction's ancestors rather than maintaining a
-second graph, used by profile expansion's `<id>/*` wildcard), and
+second graph; no longer used by selection or profiles), and
 `to_dict()` (the plain-dict rendering handed to both the `get_taxonomy_tool`
 MCP tool and the batch LLM classifier, a single rendering so the two paths
 can't drift on what they tell a model is valid).

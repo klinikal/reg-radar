@@ -11,6 +11,7 @@ from sqlalchemy.exc import OperationalError
 from regradar.classification import winning_classification_rows
 from regradar.document import build_frontmatter, effective_body_md, frontmatter_to_json_safe
 from regradar.profiles import DOCUMENT_TYPE_AXIS, INSTRUMENT_AXIS
+from regradar.selection import jurisdiction_closure, validate
 from regradar.changes import CONFIG_ERROR_KEY, DATASET_IMPORT_CURSOR_KEY, CursorError, decode_cursor, encode_cursor
 
 logger = logging.getLogger(__name__)
@@ -245,11 +246,13 @@ def _jurisdiction_filter_conditions(jurisdictions, taxonomy, prefix: str = "") -
         return [], {}
     if taxonomy is None:
         raise ValueError("jurisdictions filter requires a taxonomy")
-    expanded = set()
-    for j in jurisdictions:
-        j = j.lower()
-        expanded.add(j)
-        expanded.update(taxonomy.ancestors(j))
+    # One meaning of a country everywhere (regradar.selection): itself plus
+    # its ancestors. A misspelt id raises with suggestions instead of
+    # silently matching nothing.
+    validate([(j, "the jurisdictions argument") for j in jurisdictions], [], taxonomy)
+    expanded = jurisdiction_closure(jurisdictions, taxonomy)
+    if expanded is None:
+        return [], {}
     params = {}
     placeholders = []
     for i, j in enumerate(sorted(expanded)):

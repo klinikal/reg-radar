@@ -1,6 +1,7 @@
-# See eu-casp.yaml for the jurisdictions/languages/regulators rationale.
+# See eu-casp.yaml for the jurisdictions/languages/regulators rationale. `eu` is the
+# EU-wide bodies only; a firm adds its own country (e.g. `[se, intl]`).
 name: eu-bank
-jurisdictions: [eu/*, intl]
+jurisdictions: [eu, intl]
 activities: [bank]
 instruments: []
 exclude_instruments: []

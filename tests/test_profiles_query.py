@@ -45,13 +45,26 @@ def _seed_esma_and_bafin(engine):
     insert_item(engine, _item("de-bafin", "i-bafin"))
 
 
-def test_eu_casp_with_wildcard_jurisdiction_matches_esma_and_bafin():
+def _country_profile(tmp_path, *jurisdictions):
+    p = tmp_path / "country.yaml"
+    p.write_text(f"name: country\njurisdictions: [{', '.join(jurisdictions)}]\nactivities: [casp]\n")
+    return expand_profile(load_profile(str(p), _taxonomy(), _activities()), _taxonomy(), _activities())
+
+
+def test_a_country_profile_matches_its_regulator_and_the_eu_wide_body(tmp_path):
     engine = _engine()
     _seed_esma_and_bafin(engine)
-    expanded = _expanded("eu-casp")  # jurisdictions: [eu/*]
 
-    results = search_items(engine, "", profile=expanded)
+    results = search_items(engine, "", profile=_country_profile(tmp_path, "de"))
     assert {r["regulator_id"] for r in results} == {"esma", "de-bafin"}
+
+
+def test_shipped_eu_casp_is_the_eu_wide_bodies_not_the_member_states():
+    engine = _engine()
+    _seed_esma_and_bafin(engine)
+
+    results = search_items(engine, "", profile=_expanded("eu-casp"))  # jurisdictions: [eu, intl]
+    assert {r["regulator_id"] for r in results} == {"esma"}
 
 
 def test_eu_jurisdiction_without_wildcard_matches_only_esma(tmp_path):
@@ -142,12 +155,12 @@ def test_uk_equities_dealer_exclude_instruments_removes_mica_only_items(tmp_path
     assert [r["id"] for r in results] == ["i-mifid2"]
 
 
-def test_profile_param_on_get_recent_search_items_advanced_get_warnings_get_items_since():
+def test_profile_param_on_get_recent_search_items_advanced_get_warnings_get_items_since(tmp_path):
     """Every query function the design notes list gets a profile param that
     actually filters (../wiki/content/concept-profiles-activities.md design notes)."""
     engine = _engine()
     _seed_esma_and_bafin(engine)
-    expanded = _expanded("eu-casp")
+    expanded = _country_profile(tmp_path, "de")
 
     assert {r["regulator_id"] for r in get_recent(engine, profile=expanded)} == {"esma", "de-bafin"}
     items, total = search_items_advanced(engine, profile=expanded)

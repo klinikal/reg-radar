@@ -1,10 +1,15 @@
-# eu/* selects EU-level output plus every member state (see
-# wiki/content/concept-profiles-activities.md). regulators stays empty per the task-7 ruling; languages stays
-# empty (all) since a pan-EU firm needs member-state-language output, not
-# just English - unlike uk-equities-dealer, which watches a single
-# English-language jurisdiction.
+# A profile is a reading lens: it filters what was collected and never
+# causes collection (what is collected is config/modules.yaml).
+#
+# `eu` is the EU-wide bodies only (ESMA, EBA, EIOPA, AMLA), plus `intl`
+# (international standard setters). A firm adds its own country, which brings
+# that country's regulators and the EU-wide bodies: for a Swedish CASP,
+# `jurisdictions: [se, intl]` (see wiki/content/concept-profiles-activities.md).
+# regulators stays empty per the task-7 ruling; languages stays empty (all)
+# since a firm needs member-state-language output, not just English - unlike
+# uk-equities-dealer, which watches a single English-language jurisdiction.
 name: eu-casp
-jurisdictions: [eu/*, intl]
+jurisdictions: [eu, intl]
 activities: [casp]
 instruments: []
 exclude_instruments: []

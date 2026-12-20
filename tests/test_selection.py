@@ -117,3 +117,35 @@ def test_collection_issue_scope_and_mirror_give_the_same_set(entries, tmp_path):
     # With no jurisdiction entry the mirror means "everything"; compare only when one was given.
     if any(e in TAX.jurisdiction_ids() or e == "*" for e in entries):
         assert mirrored["in_scope"] == want
+
+
+# --- read paths share the one meaning (#235) ------------------------------------------
+
+def test_the_read_tools_jurisdictions_argument_uses_the_shared_closure_and_fails_loudly():
+    from sqlalchemy import create_engine
+    from collector.storage import init_db
+    from mcpserver.queries import _jurisdiction_filter_conditions, search_items
+
+    conditions, params = _jurisdiction_filter_conditions(["se"], TAX)
+    assert sorted(params.values()) == ["eu", "se"]                       # itself plus its ancestors
+    assert _jurisdiction_filter_conditions(["*"], TAX) == ([], {})        # no restriction
+    with pytest.raises(ValueError) as exc:
+        _jurisdiction_filter_conditions(["sweeden"], TAX)
+    assert "'sweeden' (the jurisdictions argument): did you mean `se`" in str(exc.value)
+
+
+def test_the_web_ui_filter_uses_the_shared_closure(monkeypatch):
+    import webui.app as app_module
+
+    monkeypatch.setattr(app_module, "get_taxonomy", lambda: TAX)
+    regs = [{"id": "se-fi", "jurisdiction": "se"}, {"id": "esma", "jurisdiction": "eu"}, {"id": "mt-mfsa", "jurisdiction": "mt"}]
+    assert app_module._regulator_ids_for_jurisdictions(["se"], regs) == ["se-fi", "esma"]
+    assert app_module._regulator_ids_for_jurisdictions([], regs) is None
+
+
+def test_an_invalid_selection_is_shown_in_the_web_ui_with_the_suggestions(tmp_path, monkeypatch):
+    from webui.modules import INVALID, load_module_state
+
+    (tmp_path / "modules.yaml").write_text("version: 1\nmodules:\n  - id: sweeden\n")
+    state = load_module_state("config/regulators", str(tmp_path / "modules.yaml"), "config/jurisdictions.yaml")
+    assert state.mode == INVALID and "did you mean `se`" in state.error

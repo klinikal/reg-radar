@@ -1,9 +1,10 @@
-# CASP watch for Malta (MFSA), the UK (FCA) and EU-level output. eu/* already
-# covers Malta (mt) and every other member state; gb adds the UK; intl adds
-# international standard setters. Languages stays empty (all) so member-state
-# language output is not dropped.
+# CASP watch for Malta (MFSA), the UK (FCA) and EU-level output: `mt` is
+# Malta's regulators plus the EU-wide bodies (its ancestor), `gb` adds the UK,
+# `intl` adds international standard setters. No other member state. Languages
+# stays empty (all) so member-state language output is not dropped. A
+# reading lens only: it never causes collection.
 name: mfsa-fca-casp
-jurisdictions: [eu/*, gb, intl]
+jurisdictions: [mt, gb, intl]
 activities: [casp]
 instruments: []
 exclude_instruments: []

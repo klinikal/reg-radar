@@ -20,6 +20,7 @@ from fastapi.responses import Response
 from collector.storage import init_db
 from mcpserver.queries import get_item, get_month_facets, get_unclassified, list_regulators, search_items_advanced
 from regradar.classification import remove_classification, write_classification
+from regradar.selection import jurisdiction_closure
 from regradar.profiles import ProfileError, get_expanded_profile, list_shipped_profiles, load_activities
 from regradar.rules import MAX_PATTERN_LENGTH, load_raw_rules, write_raw_rules
 from regradar.taxonomy import load_and_exit_on_error
@@ -190,12 +191,9 @@ def _regulator_ids_for_jurisdictions(jurisdictions: list[str], regulators: list[
     the matching regulator ids, or None if no jurisdiction filter is set."""
     if not jurisdictions:
         return None
-    taxonomy = get_taxonomy()
-    wanted = set()
-    for j in jurisdictions:
-        j = j.lower()
-        wanted.add(j)
-        wanted.update(taxonomy.ancestors(j))
+    wanted = jurisdiction_closure(jurisdictions, get_taxonomy())
+    if wanted is None:
+        return None
     return [r["id"] for r in regulators if (r.get("jurisdiction") or "").lower() in wanted]
 
 

@@ -109,6 +109,22 @@ def validate(entries: list[tuple[str, str]], regulators: list[dict], taxonomy: T
         raise SelectionError(text)
 
 
+def jurisdiction_closure(entries: list[str], taxonomy: Taxonomy) -> set[str] | None:
+    """The jurisdiction ids whose regulators `entries` select: each entry and
+    its ancestors. None means no restriction (`*`). The one implementation
+    behind collection, the mirror, profiles and the read tools' `jurisdictions`
+    argument. Entries are assumed validated (see `validate`)."""
+    ids: set[str] = set()
+    for entry in entries:
+        entry = entry.strip()
+        if entry == ALL:
+            return None
+        j = entry.lower()
+        ids.add(j)
+        ids.update(taxonomy.ancestors(j))
+    return ids
+
+
 def reasons(reg: dict, entries: list, regulator_ids: set, taxonomy: Taxonomy) -> list[tuple[str, str]]:
     """[(entry, why)] for every entry that selects `reg`, in entry order. `why`
     is shown to the user: `named`, `jurisdiction se`, `ancestor of se`,
@@ -126,7 +142,7 @@ def reasons(reg: dict, entries: list, regulator_ids: set, taxonomy: Taxonomy) ->
             j = entry.strip().lower()
             if own == j:
                 out.append((entry, f"jurisdiction {j}"))
-            elif own in taxonomy.ancestors(j):
+            elif own in jurisdiction_closure([j], taxonomy):
                 out.append((entry, f"ancestor of {j}"))
     return out
 

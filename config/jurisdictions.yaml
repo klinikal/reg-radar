@@ -122,8 +122,9 @@
     Federal (onshore) regime. SCA/UAE CMA and CBUAE regulate here. The DIFC and
     ADGM financial free zones are constitutionally carved out of federal
     financial-services law and are modelled as separate children, not as part of
-    ae's own scope: a profile selecting `ae` gets onshore only; `ae/*` opts into
-    the free zones as well.
+    ae's own scope: selecting `ae` gets onshore only; list a free zone
+    (`ae-difc`) to get it as well - a country brings its own regulators plus
+    its ancestors', so `ae-difc` also brings the federal ones.
 - id: ae-dubai
   name: Dubai (Emirate)
   parents: [ae]
@@ -143,7 +144,7 @@
   parents: [ae]
   note: Financial free zone; FSRA. Own civil/commercial law; federal financial-services law disapplied.
 # Standalone root, NO parent/child edges. Profiles opt in explicitly with
-# `jurisdictions: [eu/*, intl]`.
+# `jurisdictions: [eu, intl]`.
 - id: intl
   name: International standard-setting bodies
   type: international

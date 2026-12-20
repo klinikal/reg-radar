@@ -111,15 +111,38 @@ def test_expand_profile_jurisdiction_ancestor_union_for_member_state(tmp_path):
     assert expanded.jurisdiction_ids == {"fr", "eu"}
 
 
-def test_expand_profile_eu_star_descendant_expansion_includes_every_member_state():
+def test_shipped_profiles_cover_the_eu_wide_bodies_not_the_member_states():
     taxonomy = _taxonomy()
     activities = _activities()
-    profile = load_profile("eu-casp", taxonomy, activities)
-    expanded = expand_profile(profile, taxonomy, activities)
-    assert "eu" in expanded.jurisdiction_ids
-    assert "fr" in expanded.jurisdiction_ids
-    assert "de" in expanded.jurisdiction_ids
-    assert "gb" not in expanded.jurisdiction_ids  # gb is not an EU/EEA jurisdiction
+    for name in ("eu-casp", "eu-bank", "eu-emi"):
+        ids = expand_profile(load_profile(name, taxonomy, activities), taxonomy, activities).jurisdiction_ids
+        assert ids == {"eu", "intl"}
+    mfsa = expand_profile(load_profile("mfsa-fca-casp", taxonomy, activities), taxonomy, activities)
+    assert mfsa.jurisdiction_ids == {"mt", "eu", "gb", "intl"}   # Malta, the UK, EU-level; no other member state
+
+
+def _expand_text(tmp_path, jurisdictions):
+    taxonomy, activities = _taxonomy(), _activities()
+    p = tmp_path / "p.yaml"
+    p.write_text(f"name: p\njurisdictions: {jurisdictions}\n")
+    return expand_profile(load_profile(str(p), taxonomy, activities), taxonomy, activities), p
+
+
+def test_a_country_brings_its_ancestors_and_star_means_no_restriction(tmp_path):
+    assert _expand_text(tmp_path, "[se]")[0].jurisdiction_ids == {"se", "eu"}
+    assert _expand_text(tmp_path, "[se, gb]")[0].jurisdiction_ids == {"se", "eu", "gb"}
+    assert _expand_text(tmp_path, "['*']")[0].jurisdiction_ids == set()
+
+
+def test_profile_jurisdiction_errors_name_the_file_and_entry_with_suggestions(tmp_path):
+    taxonomy, activities = _taxonomy(), _activities()
+    p = tmp_path / "bad.yaml"
+    p.write_text("name: bad\njurisdictions: [se, sweeden, 'eu/*']\n")
+    with pytest.raises(ProfileError) as exc:
+        load_profile(str(p), taxonomy, activities)
+    text = str(exc.value)
+    assert f"{p}, jurisdictions entry 2" in text and "did you mean `se`" in text
+    assert "jurisdictions entry 3" in text and "`/*` form no longer exists" in text
 
 
 def test_expand_profile_plain_jurisdiction_does_not_add_descendants(tmp_path):
