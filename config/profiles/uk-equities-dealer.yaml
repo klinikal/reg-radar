@@ -1,4 +1,5 @@
-# Architecture doc §5.2, verbatim.
+# Architecture doc §5.2, verbatim. `gb` has no ancestor, so this is the UK's
+# regulators plus `intl`.
 name: uk-equities-dealer
 jurisdictions: [gb, intl]
 activities: [equities_dealing]

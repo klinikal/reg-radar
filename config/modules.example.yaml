@@ -4,9 +4,10 @@
 # config/modules.yaml (gitignored, never touched by `git pull`) is your
 # selection from it. The easiest way to write one is:
 #
-#   reg-radar setup                      # pick jurisdictions and regulators
-#   reg-radar modules list               # what this install collects
-#   reg-radar modules enable eu/*        # adjust it later
+#   reg-radar setup                      # asks which countries you operate in
+#   reg-radar modules list               # what this install collects, and why
+#   reg-radar modules list --jurisdictions   # the country ids you can choose
+#   reg-radar modules enable se          # adjust it later
 #
 # Those show what a selection will collect, and how much, before writing.
 # To hand-edit instead, copy this file and read on:
@@ -17,16 +18,26 @@
 # YAML dump, so hand-written comments in it are not preserved; the previous
 # version is kept as modules.yaml.bak.
 #
-# A module IS a regulator: `uk-fca`, `esma`, `mt-mfsa` - any `id` in
-# config/regulators/*.yaml. A jurisdiction wildcard (`eu/*`, `gb/*`) is a
-# convenience selector that expands to every regulator in that jurisdiction
-# and its descendants in config/jurisdictions.yaml - `eu/*` therefore covers
-# ESMA and every member state's authority.
+# What an `id` means (one meaning, everywhere - collection, the mirror scope
+# and the source-health issue scope):
+#
+#   se        Sweden's own regulators PLUS those of its ancestors, here the
+#             EU-wide bodies (ESMA, EBA, EIOPA, AMLA), because both apply in
+#             Sweden. Never Malta, never France.
+#   eu        the EU-wide bodies only, not the member states
+#   gb        the UK's regulators (it has no ancestor)
+#   uk-fca    one regulator, by its id in config/regulators/*.yaml
+#   '*'       every regulator in the registry (explicit and deliberate)
+#
+# Several countries: list them, one entry each (se, mt). `se/*`-style
+# wildcards no longer exist; the collector refuses them and says what to write.
+# A misspelt id stops the collector at start-up, naming every bad value and
+# the nearest valid ids.
 #
 # Resolution order, narrower always winning:
 #   1. defaults
-#   2. jurisdiction wildcard (eu/*)
-#   3. explicit module id (uk-fca)
+#   2. a country or `*` entry (first in file order that selects the regulator)
+#   3. the regulator named by id (uk-fca)
 #   4. sources: within a module
 #
 # The registry wins on `false`: anything config/regulators/ marks
@@ -42,7 +53,7 @@
 # because you will never want it, not because you are unsure.
 #
 # With no config/modules.yaml at all, the collector collects nothing and says
-# so. Set REGRADAR_COLLECT_ALL=true to collect the whole registry instead.
+# so. Nothing below is selected until you uncomment or add it.
 
 version: 1
 
@@ -50,15 +61,15 @@ defaults:
   schedule: "0 6 * * *"          # inherited by any module without its own
   on_enable: new_only            # new_only | backfill_from | backfill_all
 
-modules:
-  # Every EU/EEA regulator, including the supranational ones (ESMA, EBA, ...).
-  - id: eu/*
-    schedule: "0 6 * * *"
-
+modules: []
+  # Your countries - replace the example ids with the ones you operate in:
+  # - id: se                   # Sweden plus the EU-wide bodies
+  # - id: gb                   # the UK
+  #
   # One regulator, narrowed to two of its sources. Omit `sources:` for all.
-  - id: uk-fca
-    sources: [news, warnings]
-    schedule: "0 6 * * *"
+  # - id: uk-fca
+  #   sources: [news, warnings]
+  #   schedule: "0 6 * * *"
 
   # `schedule:` is a per-module cron cadence. The collector adds one job per
   # *distinct* resolved expression, so the job count tracks the cadences in

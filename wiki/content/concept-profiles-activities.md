@@ -18,9 +18,12 @@ entry has an `id`, a `name`, and a list of `instruments` (taxonomy
 instrument ids) it maps to. For example `casp` maps to
 `[mica, amld, dora, travel_rule, uk_mlr, uk_fin_prom]`.
 
-A profile file has: `name`, `jurisdictions` (a list, where `<id>/*` also
-includes every descendant, so `eu/*` is ESMA-level plus every member state
-regulator, while plain `eu` is ESMA-level only), `activities`,
+A profile file has: `name`, `jurisdictions` (a list of country ids with one
+meaning everywhere, `regradar.selection`: a country is its own regulators plus its
+ancestors', so `eu` is the EU-wide bodies only and `se` is Sweden plus the EU-wide
+bodies; `*` is no restriction; the old `<id>/*` form is refused; a misspelt id fails
+with suggestions naming the profile file and entry). A profile is a reading lens: it
+filters what was collected and never causes collection, `activities`,
 `instruments` (additional explicit instruments), `exclude_instruments`
 (hard exclude, subtracted last), `document_types` (empty means all),
 `regulators` (empty means all in matched jurisdictions), `languages`, and
@@ -28,8 +31,9 @@ regulator, while plain `eu` is ESMA-level only), `activities`,
 
 Expansion:
 
-1. Jurisdiction set = union of each selected jurisdiction and its
-   ancestors, expanded with descendants where `<id>/*` syntax is used.
+1. Jurisdiction set = each selected jurisdiction and its ancestors
+   (`regradar.selection.jurisdiction_closure`, also used by the read tools'
+   `jurisdictions` argument and the web UI filter).
 2. Instrument set = union of instruments from selected activities, plus
    explicit `instruments`, minus `exclude_instruments`.
 3. An item matches if its jurisdiction is in the jurisdiction set, and

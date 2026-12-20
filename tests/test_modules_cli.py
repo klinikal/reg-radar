@@ -94,6 +94,7 @@ def env(tmp_path):
         jurisdictions_path=str(tmp_path / "jurisdictions.yaml"),
         modules_path=str(tmp_path / "modules.yaml"),
         all=False,
+        jurisdictions=False,
         on_enable=None,
         module_id=None,
         module_ids=[],
@@ -150,7 +151,7 @@ def test_cadence_defaults_come_from_what_the_registry_declares(env):
 def test_entry_writes_a_schedule_only_when_it_is_an_exception(env):
     assert m.entry_for("us-occ", None, reg(env, "us-occ")) == {"id": "us-occ", "schedule": m.CADENCE_FAST}
     assert m.entry_for("esma", None, reg(env, "esma")) == {"id": "esma"}
-    assert m.entry_for("eu/*") == {"id": "eu/*"}
+    assert m.entry_for("se") == {"id": "se"}
 
 
 def test_unbackfillable_names_the_registrys_own_reason(env):
@@ -169,26 +170,26 @@ def test_parse_on_enable():
             m.parse_on_enable(bad)
 
 
-def test_setup_groups_cover_every_regulator_in_the_registry(env):
+def test_country_options_show_own_and_selected_counts(env):
     regulators, taxonomy = m.load_context(env)
-    groups = m.group_jurisdictions(regulators, taxonomy)
-    grouped = [r["id"] for g in groups for r in g["regulators"]]
-    assert sorted(grouped) == sorted(r["id"] for r in regulators)
-    assert len(grouped) == len(set(grouped))          # no regulator offered twice
-    assert [g["id"] for g in groups] == ["eu", "gb", "us", "sg"]   # GROUP_ROOTS order, empties dropped
+    options = {o["id"]: o for o in m.country_options(regulators, taxonomy)}
+    assert set(options) == {"eu", "fr", "gb", "us", "sg"}
+    assert (options["eu"]["own"], options["eu"]["total"]) == (1, 1)      # the EU-wide bodies only
+    assert (options["fr"]["own"], options["fr"]["total"]) == (1, 2)      # France plus its ancestor's body
+    assert options["gb"]["total"] == 1
 
 
 # --- the commands ----------------------------------------------------------
 
 def test_enable_then_disable_round_trip(env, capsys):
-    assert run(env, "enable", module_ids=["gb/*"]) == 0
+    assert run(env, "enable", module_ids=["gb"]) == 0
     assert run(env, "enable", module_ids=["us-occ"]) == 0
     doc = written(env)
-    assert doc["modules"] == [{"id": "gb/*"}, {"id": "us-occ", "schedule": m.CADENCE_FAST}]
+    assert doc["modules"] == [{"id": "gb"}, {"id": "us-occ", "schedule": m.CADENCE_FAST}]
     assert doc["defaults"]["on_enable"] == "new_only"
 
     assert run(env, "disable", module_id="us-occ") == 0
-    assert written(env)["modules"] == [{"id": "gb/*"}]
+    assert written(env)["modules"] == [{"id": "gb"}]
     # The file it replaced is still there - PyYAML cannot round-trip
     # comments, so the backup is the only thing that makes a hand-edited
     # file recoverable.
@@ -200,7 +201,7 @@ def test_enable_produces_a_file_the_collector_accepts(env):
     parse - the failure this closes is a CLI that writes something the
     collector then refuses at startup."""
     from collector.main import load_regulators
-    assert run(env, "enable", module_ids=["eu/*"]) == 0
+    assert run(env, "enable", module_ids=["fr"]) == 0
     selected = load_regulators(env.regulators_path, modules_path=env.modules_path,
                                jurisdictions_path=env.jurisdictions_path)
     assert sorted(r["id"] for r in selected) == ["esma", "fr-amf"]
@@ -216,7 +217,7 @@ def test_enable_backfill_all_against_unsupported_source_writes_nothing(env, caps
 
 
 def test_enable_backfill_all_leaves_an_existing_selection_untouched(env):
-    assert run(env, "enable", module_ids=["eu/*"]) == 0
+    assert run(env, "enable", module_ids=["eu"]) == 0
     before = open(env.modules_path).read()
     assert run(env, "enable", module_ids=["us-occ"], on_enable="backfill_all") == 1
     assert open(env.modules_path).read() == before
@@ -250,19 +251,19 @@ def test_disable_warns_that_the_gap_may_be_unrecoverable_and_names_the_limit(env
     assert "the hole is permanent" in out
 
 
-def test_disable_expands_the_wildcard_that_was_selecting_it(env, capsys):
-    """Dropping one regulator out of `eu/*` is only expressible by naming
+def test_disable_expands_the_entry_that_was_selecting_it(env, capsys):
+    """Dropping one regulator out of `fr` is only expressible by naming
     the rest - refusing instead would be refusing something the schema can
     express."""
-    run(env, "enable", module_ids=["eu/*"])
+    run(env, "enable", module_ids=["fr"])
     capsys.readouterr()
     assert run(env, "disable", module_id="fr-amf") == 0
     assert written(env)["modules"] == [{"id": "esma"}]
-    assert "was selected through the wildcard eu/*" in capsys.readouterr().out
+    assert "was selected through the entry fr" in capsys.readouterr().out
 
 
 def test_disable_of_something_not_selected_changes_nothing(env, capsys):
-    run(env, "enable", module_ids=["gb/*"])
+    run(env, "enable", module_ids=["gb"])
     before = open(env.modules_path).read()
     assert run(env, "disable", module_id="esma") == 0
     assert "not selected" in capsys.readouterr().out
@@ -289,7 +290,7 @@ def test_list_without_a_selection_points_at_setup(env, capsys):
 
 
 def test_list_all_shows_what_is_not_selected(env, capsys):
-    run(env, "enable", module_ids=["gb/*"])
+    run(env, "enable", module_ids=["gb"])
     capsys.readouterr()
     run(env, "list", all=True)
     out = capsys.readouterr().out
@@ -299,8 +300,8 @@ def test_list_all_shows_what_is_not_selected(env, capsys):
 def test_broken_modules_file_is_named_not_silently_replaced(env, capsys):
     with open(env.modules_path, "w") as f:
         f.write("version: 1\nmodules:\n  - id: nope\n")
-    assert run(env, "enable", module_ids=["gb/*"]) == 1
-    assert "unknown module id 'nope'" in capsys.readouterr().err
+    assert run(env, "enable", module_ids=["gb"]) == 1
+    assert "'nope'" in capsys.readouterr().err
 
 
 def test_setup_refuses_to_prompt_when_there_is_no_terminal(env, capsys, monkeypatch):
@@ -312,10 +313,60 @@ def test_setup_refuses_to_prompt_when_there_is_no_terminal(env, capsys, monkeypa
 def test_cli_wires_both_commands(env):
     parser = build_parser()
     assert parser.parse_args(["setup"]).modules_command == "setup"
-    args = parser.parse_args(["modules", "enable", "us/*", "--on-enable=backfill_all"])
-    assert (args.modules_command, args.module_ids, args.on_enable) == ("enable", ["us/*"], "backfill_all")
+    args = parser.parse_args(["modules", "enable", "us", "--on-enable=backfill_all"])
+    assert (args.modules_command, args.module_ids, args.on_enable) == ("enable", ["us"], "backfill_all")
     # The web UI's empty state hands the user a comma-separated list of the
     # regulators that are missing (webui.modules.enable_hint) - pasting it
     # has to work, commas and all.
     assert parser.parse_args(["modules", "enable", "esma,", "fr-amf"]).module_ids == ["esma,", "fr-amf"]
     assert parser.parse_args(["modules", "disable", "sg-mas"]).module_id == "sg-mas"
+
+
+# --- one meaning, with reasons and loud errors (#235) ----------------------------
+
+def test_list_says_why_each_regulator_is_selected(env, capsys):
+    run(env, "enable", module_ids=["fr"])
+    run(env, "enable", module_ids=["us-occ"])
+    capsys.readouterr()
+    assert run(env, "list") == 0
+    rows = {line.split()[0]: line for line in capsys.readouterr().out.splitlines() if line.startswith(("esma", "fr-amf", "us-occ"))}
+    assert "ancestor of fr" in rows["esma"] and "jurisdiction fr" in rows["fr-amf"] and "named" in rows["us-occ"]
+
+
+def test_list_jurisdictions_prints_the_ids_you_can_choose(env, capsys):
+    assert run(env, "list", jurisdictions=True) == 0
+    out = capsys.readouterr().out
+    assert "France" in out and "United Kingdom" in out and "`*` selects everything (6 regulators)" in out
+
+
+def test_a_misspelt_country_stops_enable_with_suggestions_and_writes_nothing(env, capsys):
+    run(env, "enable", module_ids=["gb"])
+    before = open(env.modules_path).read()
+    capsys.readouterr()
+    assert run(env, "enable", module_ids=["franse", "sg", "unitedkingdom", "zzzzqq"]) == 1
+    err = capsys.readouterr().err
+    assert "'franse'" in err and "did you mean `fr`" in err
+    assert "'unitedkingdom'" in err and "`gb`" in err      # every bad value in one go
+    assert "'zzzzqq'" in err and "Jurisdiction ids:" in err and "reg-radar modules list --jurisdictions" in err
+    assert "Nothing was written" in err
+    assert open(env.modules_path).read() == before            # the valid `sg` was not applied either
+
+
+def test_setup_asks_for_countries_and_never_defaults_to_one(env, capsys, monkeypatch):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    answers = iter(["", "franse", "fr", "", "y"])      # blank is refused, a misspelling is corrected
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    assert run(env, "setup") == 0
+    out = capsys.readouterr().out
+    assert "Which countries do you operate in" in out and "Nothing entered" in out and "did you mean `fr`" in out
+    assert "That selects 2 regulator(s)" in out and "ancestor of fr" in out
+    assert written(env)["modules"] == [{"id": "fr"}]
+
+
+def test_setup_star_needs_an_explicit_confirmation_with_the_count(env, capsys, monkeypatch):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    answers, prompts = iter(["*", "n", "gb", "", "y"]), []
+    monkeypatch.setattr("builtins.input", lambda prompt="": (prompts.append(prompt), next(answers))[1])
+    assert run(env, "setup") == 0
+    assert any("`*` is all 6 regulators" in p for p in prompts)
+    assert written(env)["modules"] == [{"id": "gb"}]

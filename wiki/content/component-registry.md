@@ -1,7 +1,7 @@
 ---
 title: Registry
 type: component
-sources: [regradar/registry.py]
+sources: [regradar/registry.py, regradar/selection.py]
 last-verified: 2026-09-10
 ---
 
@@ -22,13 +22,15 @@ regulator, and validates each source's `backfill`/`staleness` blocks
 (`_source_backfill_error`, `_source_staleness_error`). With no `modules_path`, it returns
 the whole registry.
 
-With `modules_path` set (only the collector daemon does this), three states: a present
+With `modules_path` set (only the collector daemon does this), two states: a present
 `config/modules.yaml` resolves exactly what it selects (`_resolve_modules`); an absent
-file with `REGRADAR_COLLECT_ALL=true` collects the whole registry; otherwise nothing is
-collected, and a line points the operator at `reg-radar setup`.
+file collects nothing, and a line points the operator at `reg-radar setup`. A selection
+that cannot be applied (a misspelt country) is logged, stored in `sync_state` as
+`config_error` for `get_health`, and exits 1 (the container restarts and repeats the same message).
 
-`_resolve_modules` applies the resolution order defaults -> jurisdiction wildcard (e.g.
-`fr/*`, narrowest match wins) -> explicit module id -> `sources:` list, attaches a
+`_resolve_modules` asks `regradar.selection` which regulators each entry selects (a country is
+its own regulators plus its ancestors', `*` is everything), then applies defaults -> the
+first country or `*` entry that selects it -> the regulator named by id -> `sources:` list, attaches a
 resolved `module` block to each selected regulator, and refuses (raises
 `BackfillNotSupportedError`) if `on_enable: backfill_all`/`backfill_from` is requested
 against a source the registry declares cannot be backfilled. A registry `enabled: false`
@@ -45,7 +47,7 @@ pulls in apscheduler unless a `schedule:` is actually present), `on_enable` (one
 ## Inputs
 
 `config/regulators/` (directory or single file), `config/modules.yaml` (optional),
-`config/jurisdictions.yaml`, and the `REGRADAR_COLLECT_ALL` env var.
+and `config/jurisdictions.yaml`.
 
 ## Outputs and side effects
 

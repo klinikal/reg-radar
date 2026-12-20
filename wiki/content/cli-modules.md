@@ -26,12 +26,13 @@ otherwise be silently lost.
 `reg-radar modules list` reads the current file (`read_doc()`), resolves
 it against the registry (`resolve()`), and prints each selected
 regulator's jurisdiction, cadence, `on_enable` mode, how it was selected
-(direct id or wildcard), and whether the registry itself has since marked
+(VIA: the entry; WHY: `named`, `jurisdiction se`, `ancestor of se`, `everything`), and whether the registry itself has since marked
 it `enabled: false` (which overrides the selection). `--all` also lists
-unselected registry regulators.
+unselected registry regulators; `--jurisdictions` prints the country ids you can
+choose, with names, own regulator counts and what each selects.
 
-`reg-radar modules enable <id|jurisdiction/*> [...]` adds one or more ids
-or jurisdiction wildcards to the document, giving a newly-added regulator
+`reg-radar modules enable <country|regulator|*> [...]` (e.g. `enable se gb`) adds one or more
+ids to the document, giving a newly-added regulator
 its §4.4 default cadence (`entry_for()`/`cadence_for()`, daily unless the
 registry marks it as a tiny-retention feed with no backfill support, or
 an all-`page_watch` regulator, which get a faster or slower cadence).
@@ -40,7 +41,7 @@ an all-`page_watch` regulator, which get a faster or slower cadence).
 first-run volume for what was just enabled.
 
 `reg-radar modules disable <id>` removes an id from the document. If it
-was only selected through a wildcard, the wildcard is expanded into
+was only selected through a country or `*` entry, that entry is expanded into
 explicit entries so the one id can be dropped, and any registry-disabled
 regulators swept up by that expansion are named explicitly (so a later
 registry re-enable can't silently reintroduce them). It prints which of
@@ -49,11 +50,12 @@ i.e. the gap this creates is permanent.
 
 `reg-radar setup` is the interactive prompting layer over the same
 building blocks. It refuses to run if stdin isn't a TTY (pointing at
-`modules enable` for scripted installs instead). It groups the registry
-by jurisdiction (`group_jurisdictions()`, using `GROUP_ROOTS`: eu/gb/us/
-sg/ae/intl, plus anything else as its own group), lets the operator
-multi-select groups then regulators then, optionally, individual sources
-per regulator (`_pick()`, blank/`all` selects everything), asks for an
+`modules enable` for scripted installs instead). It shows the country ids
+(`country_options()`: own regulators and what each selects) and asks which countries the operator
+operates in. A blank answer is refused, there is no default country, and `*` (everything) needs a
+confirmation that states how many regulators that is. The answer is checked by
+`regradar.selection` (a misspelling prints suggestions and asks again), the resulting regulators are
+listed with why each is selected, then it asks for an
 `on_enable` mode, shows the estimated volume and any un-backfillable
 sources for that choice, and, if re-run over an existing file, shows
 which currently-collected modules this run would drop before asking for
@@ -65,9 +67,9 @@ final confirmation. Nothing is written until that confirmation.
   (all env-backed: `MODULES_PATH`, `REGULATORS_PATH`,
   `JURISDICTIONS_PATH`), plus interactive stdin answers.
 - `modules list`: the above, plus `--all` (also list unselected
-  regulators).
+  regulators) and `--jurisdictions`.
 - `modules enable`: the above, plus `module_ids` (one or more regulator
-  ids or `jurisdiction/*` wildcards, positional, trailing commas
+  country ids, regulator ids or `*`, positional, trailing commas
   ignored), `--on-enable` (`new_only|backfill_all|backfill_from=<date>`).
 - `modules disable`: the above, plus `module_id` (single, positional).
 - Reads `config/modules.yaml` (if present) and the full regulator
@@ -87,8 +89,8 @@ errors to stderr and returns 1 on validation failure or cancellation
 
 ```
 reg-radar setup
-reg-radar modules list [--all]
-reg-radar modules enable <id|jurisdiction/*> [<id> ...] [--on-enable new_only|backfill_all|backfill_from=<YYYY-MM-DD>]
+reg-radar modules list [--all] [--jurisdictions]
+reg-radar modules enable <country|regulator|*> [<id> ...] [--on-enable new_only|backfill_all|backfill_from=<YYYY-MM-DD>]
 reg-radar modules disable <id>
 ```
 
@@ -104,8 +106,8 @@ showing the current selection and asking first, and must never write
 without a final confirmation. Must never write a document that fails the
 collector's own `_load_modules_file`/`_resolve_modules` validation, an
 invalid selection leaves the existing file untouched. Must never silently
-drop a wildcard-covered, registry-disabled regulator when expanding a
-wildcard for `disable`, it must be named explicitly instead.
+drop a registry-disabled regulator covered by a country entry when expanding it
+for `disable`, it must be named explicitly instead.
 
 ## Related pages
 

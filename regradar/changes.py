@@ -24,6 +24,11 @@ _CURSOR_TS_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 # would otherwise have to import each other.
 DATASET_IMPORT_CURSOR_KEY = "dataset_import_cursor"
 
+# collector.storage sync_state key holding the message of a selection error
+# (config/modules.yaml could not be applied). The collector writes it before
+# it exits; get_health() reports it instead of "no runs yet". Empty = fine.
+CONFIG_ERROR_KEY = "config_error"
+
 
 class CursorError(ValueError):
     """Raised when a cursor string doesn't parse: missing separator, an

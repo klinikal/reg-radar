@@ -585,6 +585,7 @@ def test_scheduler_skips_invalid_digests_yaml_without_crashing(tmp_path):
 
 
 def test_digest_preview_documents_carry_jurisdiction_ancestors_and_label_provenance(tmp_path, monkeypatch, capsys):
+    (tmp_path / "fr-lens.yaml").write_text("name: fr-lens\njurisdictions: [fr]\nactivities: [casp]\n")
     """`reg-radar digest --preview` must pass the taxonomy through to
     render_digest(), or every document it builds loses
     jurisdiction_ancestors and label_provenance."""
@@ -612,7 +613,7 @@ def test_digest_preview_documents_carry_jurisdiction_ancestors_and_label_provena
     monkeypatch.setattr(digest_mod, "render_digest", spy)
 
     args = argparse.Namespace(
-        profile="eu-casp", name=None, preview=True, send=False, since=None,
+        profile=str(tmp_path / "fr-lens.yaml"), name=None, preview=True, send=False, since=None,
         digests_path="config/digests.yaml", db_path=str(db_path),
         taxonomy_path="config/taxonomy.yaml", jurisdictions_path="config/jurisdictions.yaml",
         activities_path="config/activities.yaml", profiles_dir="config/profiles",

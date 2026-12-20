@@ -1,9 +1,5 @@
-"""config/modules.yaml selection (issue #48).
-
-The one that matters is test_migration_set_matches_collect_all_set: the whole
-point of the migration writing `eu/*` + `gb/*` is that an upgraded install
-collects exactly what it collected before, and that is asserted against the
-real registry, not a fixture.
+"""config/modules.yaml selection (issue #48), with one meaning for a jurisdiction (#235):
+its own regulators plus its ancestors, never siblings or descendants; `*` is everything.
 """
 import os
 import pytest
@@ -11,17 +7,12 @@ from unittest.mock import patch
 
 from collector.main import (
     ModulesConfigError,
-    MODULES_MIGRATION_YAML,
     _load_modules_file,
-    _migrate_modules_file,
     load_regulators,
 )
-from collector.storage import init_db
-from regradar.taxonomy import Taxonomy, load_jurisdictions
-from sqlalchemy import text as sa_text
 
 
-# The eu/* regulators declare backfill support because one test below asks
+# The eu regulators declare backfill support because one test below asks
 # for `on_enable: backfill_all` over them, and an undeclared source is
 # refused outright (issue #50) - see tests/test_backfill_declaration.py.
 BACKFILLABLE = "backfill: {supported: true, method: paged_api}"
@@ -94,25 +85,13 @@ def test_modules_path_none_returns_whole_registry(config):
     assert len(regulators) == 5
 
 
-def test_absent_with_collect_all_env_is_whole_registry(config):
-    with patch.dict(os.environ, {"REGRADAR_COLLECT_ALL": "true"}):
+def test_absent_file_collects_nothing(config, caplog):
+    with caplog.at_level("INFO"):
         regulators = load_regulators(
             str(config / "regulators"),
             modules_path=str(config / "modules.yaml"),
             jurisdictions_path=str(config / "jurisdictions.yaml"),
         )
-    assert len(regulators) == 5
-
-
-def test_absent_without_env_collects_nothing(config, caplog):
-    with patch.dict(os.environ, {}, clear=False):
-        os.environ.pop("REGRADAR_COLLECT_ALL", None)
-        with caplog.at_level("INFO"):
-            regulators = load_regulators(
-                str(config / "regulators"),
-                modules_path=str(config / "modules.yaml"),
-                jurisdictions_path=str(config / "jurisdictions.yaml"),
-            )
     assert regulators == []
     assert "reg-radar setup" in caplog.text
 
@@ -128,7 +107,6 @@ def test_main_exits_cleanly_when_nothing_selected(config, tmp_path, caplog):
     }
     from collector import main as main_mod
     with patch.dict(os.environ, env):
-        os.environ.pop("REGRADAR_COLLECT_ALL", None)
         with patch.object(main_mod.sys, "argv", ["collector", "--once"]):
             with caplog.at_level("INFO"):
                 assert main_mod.main() is None  # no SystemExit, no exception
@@ -139,9 +117,22 @@ def test_main_exits_cleanly_when_nothing_selected(config, tmp_path, caplog):
 # Resolution order: defaults -> wildcard -> module id -> sources
 # ---------------------------------------------------------------------------
 
-def test_wildcard_expands_to_jurisdiction_and_descendants(config):
-    selected = _selected(_resolve(config, "version: 1\nmodules:\n  - id: eu/*\n"))
-    assert set(selected) == {"esma", "fr-amf", "mt-mfsa"}
+def test_a_jurisdiction_is_its_own_regulators_plus_its_ancestors(config):
+    """`eu` is the EU-wide bodies only; `fr` is France plus the EU-wide
+    bodies, never Malta; `gb` has no ancestor; `*` is everything."""
+    sel = lambda body: set(_selected(_resolve(config, f"version: 1\nmodules:\n{body}")))
+    assert sel("  - id: eu\n") == {"esma"}
+    assert sel("  - id: fr\n") == {"esma", "fr-amf"}
+    assert sel("  - id: gb\n") == {"uk-fca"}
+    assert sel("  - id: fr\n  - id: mt\n") == {"esma", "fr-amf", "mt-mfsa"}
+    assert sel("  - id: '*'\n") == {"esma", "fr-amf", "mt-mfsa", "uk-fca", "us-sec"}
+    assert sel("  - id: fr\n  - id: uk-fca\n") == {"esma", "fr-amf", "uk-fca"}
+
+
+def test_the_old_wildcard_form_is_an_error_that_says_what_to_write(config, caplog):
+    with pytest.raises(SystemExit):
+        _resolve(config, "version: 1\nmodules:\n  - id: eu/*\n")
+    assert "`/*` form no longer exists" in caplog.text and "Write `eu`" in caplog.text
 
 
 def test_explicit_module_id_selects_one_regulator(config):
@@ -158,46 +149,36 @@ def test_sources_list_narrows_within_a_module(config):
 def test_defaults_are_inherited(config):
     regulators = _resolve(
         config,
-        'version: 1\ndefaults:\n  schedule: "0 3 * * *"\n  on_enable: backfill_all\nmodules:\n  - id: eu/*\n',
+        'version: 1\ndefaults:\n  schedule: "0 3 * * *"\n  on_enable: backfill_all\nmodules:\n  - id: eu\n',
     )
-    assert regulators[0]["module"] == {"id": "eu/*", "schedule": "0 3 * * *", "on_enable": "backfill_all"}
+    assert regulators[0]["module"] == {"id": "eu", "schedule": "0 3 * * *", "on_enable": "backfill_all"}
 
 
-def test_wildcard_overrides_defaults(config):
+def test_a_jurisdiction_entry_overrides_defaults(config):
     regulators = _resolve(
         config,
-        'version: 1\ndefaults:\n  schedule: "0 3 * * *"\nmodules:\n  - id: eu/*\n    schedule: "0 9 * * *"\n',
+        'version: 1\ndefaults:\n  schedule: "0 3 * * *"\nmodules:\n  - id: eu\n    schedule: "0 9 * * *"\n',
     )
     assert regulators[0]["module"]["schedule"] == "0 9 * * *"
 
 
-def test_explicit_id_overrides_wildcard(config):
+def test_explicit_id_overrides_the_jurisdiction_entry(config):
     regulators = _resolve(
         config,
         'version: 1\ndefaults:\n  schedule: "0 3 * * *"\n'
-        'modules:\n  - id: eu/*\n    schedule: "0 9 * * *"\n  - id: fr-amf\n    schedule: "0 */4 * * *"\n',
+        'modules:\n  - id: fr\n    schedule: "0 9 * * *"\n  - id: fr-amf\n    schedule: "0 */4 * * *"\n',
     )
     by_id = {r["id"]: r for r in regulators}
     assert by_id["fr-amf"]["module"]["schedule"] == "0 */4 * * *"
-    assert by_id["esma"]["module"]["schedule"] == "0 9 * * *"
+    assert by_id["esma"]["module"]["schedule"] == "0 9 * * *"  # selected via fr: its ancestor
 
 
-def test_narrower_wildcard_beats_wider_one(config):
-    regulators = _resolve(
-        config,
-        'version: 1\nmodules:\n  - id: eu/*\n    schedule: "0 9 * * *"\n  - id: fr/*\n    schedule: "0 1 * * *"\n',
-    )
-    by_id = {r["id"]: r for r in regulators}
-    assert by_id["fr-amf"]["module"]["schedule"] == "0 1 * * *"
-    assert by_id["esma"]["module"]["schedule"] == "0 9 * * *"
-
-
-def test_explicit_id_without_sources_overrides_wildcard_sources(config):
+def test_explicit_id_without_sources_overrides_the_entrys_sources(config):
     """Narrower always wins, including when the narrower rule is silent about
     sources - that means "all of them", not "inherit the wildcard's list"."""
     regulators = _resolve(
         config,
-        "version: 1\nmodules:\n  - id: eu/*\n    sources: [warnings]\n  - id: esma\n",
+        "version: 1\nmodules:\n  - id: eu\n    sources: [warnings]\n  - id: esma\n",
     )
     assert _selected(regulators)["esma"] == ["news", "warnings"]
 
@@ -226,11 +207,11 @@ def test_registry_disabled_source_warns_when_selected_by_name(config, caplog):
     assert "mt-mfsa/solvency" in caplog.text
 
 
-def test_wildcard_sweep_of_disabled_sources_is_not_a_warning(config, caplog):
-    """A wildcard is not an overridden request. Warning per disabled source
+def test_a_sweep_of_disabled_sources_is_not_a_warning(config, caplog):
+    """A jurisdiction is not an overridden request. Warning per disabled source
     would put 50-odd MFSA circular lines in every run's log."""
     with caplog.at_level("WARNING"):
-        _resolve(config, "version: 1\nmodules:\n  - id: eu/*\n")
+        _resolve(config, "version: 1\nmodules:\n  - id: mt\n")
     assert caplog.text == ""
 
 
@@ -244,9 +225,21 @@ def test_unknown_module_id_is_rejected(config):
     assert exc.value.code == 1
 
 
-def test_unknown_jurisdiction_wildcard_is_rejected(config):
-    with pytest.raises(SystemExit):
-        _resolve(config, "version: 1\nmodules:\n  - id: zz/*\n")
+def test_misspelt_country_names_every_bad_value_with_suggestions(config, caplog):
+    body = "version: 1\nmodules:\n  - id: fr\n  - id: franse\n  - id: Malta\n  - id: zzzzqq\n"
+    with pytest.raises(SystemExit) as exc:
+        _resolve(config, body)
+    assert exc.value.code == 1
+    text = caplog.text
+    assert "'franse'" in text and "modules.yaml, entry 2" in text and "did you mean `fr`" in text
+    assert "'Malta'" in text and "entry 3" in text and "did you mean `mt`" in text
+    assert "'zzzzqq'" in text and "no close match" in text and "reg-radar modules list --jurisdictions" in text
+
+
+def test_a_valid_jurisdiction_that_selects_nothing_warns(config, caplog):
+    with caplog.at_level("WARNING"):
+        _resolve(config, "version: 1\nmodules:\n  - id: us\n")  # its only regulator is enabled: false
+    assert "'us'" in caplog.text and "enabled: false" in caplog.text
 
 
 def test_unknown_source_label_is_rejected(config):
@@ -285,88 +278,6 @@ def test_empty_modules_list_selects_nothing(config):
     assert _resolve(config, "version: 1\nmodules: []\n") == []
 
 
-# ---------------------------------------------------------------------------
-# Migration
-# ---------------------------------------------------------------------------
-
-def _db_with_item(tmp_path, with_item):
-    engine = init_db(str(tmp_path / "m.db"))
-    if with_item:
-        with engine.begin() as conn:
-            conn.execute(sa_text(
-                "INSERT INTO items (id, regulator_id, source_label, title, url) "
-                "VALUES ('x1', 'esma', 'news', 't', 'https://example.invalid/1')"
-            ))
-    return engine
-
-
-def test_migration_writes_modules_file_for_an_existing_install(tmp_path):
-    modules_path = tmp_path / "modules.yaml"
-    engine = _db_with_item(tmp_path, with_item=True)
-    with patch.dict(os.environ, {}, clear=False):
-        os.environ.pop("REGRADAR_COLLECT_ALL", None)
-        _migrate_modules_file(engine, str(modules_path))
-    assert modules_path.read_text() == MODULES_MIGRATION_YAML
-    assert "eu/*" in modules_path.read_text() and "gb/*" in modules_path.read_text()
-
-
-def test_migration_does_not_write_for_a_fresh_install(tmp_path):
-    modules_path = tmp_path / "modules.yaml"
-    engine = _db_with_item(tmp_path, with_item=False)
-    with patch.dict(os.environ, {}, clear=False):
-        os.environ.pop("REGRADAR_COLLECT_ALL", None)
-        _migrate_modules_file(engine, str(modules_path))
-    assert not modules_path.exists()
-
-
-def test_migration_never_overwrites_an_existing_file(tmp_path):
-    modules_path = tmp_path / "modules.yaml"
-    modules_path.write_text("version: 1\nmodules: []\n")
-    engine = _db_with_item(tmp_path, with_item=True)
-    _migrate_modules_file(engine, str(modules_path))
-    assert modules_path.read_text() == "version: 1\nmodules: []\n"
-
-
-def test_migration_set_matches_collect_all_set(tmp_path):
-    """Acceptance criterion: no behaviour change for existing installs. The
-    migration-written file must resolve to exactly the regulator/source set
-    the pre-#48 collector walked - the real registry, not a fixture."""
-    def enabled_pairs(regulators):
-        return sorted(
-            f"{r['id']}/{s['label']}"
-            for r in regulators if r.get("enabled", True)
-            for s in (r.get("sources") or []) if s.get("enabled", True)
-        )
-
-    everything = load_regulators("config/regulators")
-    taxonomy = Taxonomy(0, {}, load_jurisdictions("config/jurisdictions.yaml"))
-
-    def in_eea_or_uk(reg):
-        return {"eu", "gb"} & {reg["jurisdiction"], *taxonomy.ancestors(reg["jurisdiction"])}
-
-    # "No behaviour change" means the set an EEA+UK install collected before
-    # the global coverage expansion - not the whole registry, which now also
-    # holds the US and will grow further. A registry entry outside eu/gb is
-    # deliberately NOT selected by migration: an existing install never
-    # collected it, and that is precisely why #48 had to land first.
-    before = enabled_pairs(r for r in everything if in_eea_or_uk(r))
-    modules_path = tmp_path / "modules.yaml"
-    modules_path.write_text(MODULES_MIGRATION_YAML)
-    after = enabled_pairs(load_regulators(
-        "config/regulators",
-        modules_path=str(modules_path),
-        jurisdictions_path="config/jurisdictions.yaml",
-    ))
-    assert before == after
-    assert len(before) > 0
-
-    # The teeth: every non-EEA/UK entry must be absent from an upgraded
-    # install. Without this the test passes vacuously as the registry grows.
-    outside = [r["id"] for r in everything if not in_eea_or_uk(r)]
-    assert outside, "expected at least one non-EEA/UK regulator in the registry"
-    assert not [p for p in after if p.split("/")[0] in outside]
-
-
 def test_example_file_is_valid_and_resolves_against_the_real_registry():
     doc = _load_modules_file("config/modules.example.yaml")
     assert doc["version"] == 1
@@ -375,3 +286,43 @@ def test_example_file_is_valid_and_resolves_against_the_real_registry():
         modules_path="config/modules.example.yaml",
         jurisdictions_path="config/jurisdictions.yaml",
     )
+
+
+# ---------------------------------------------------------------------------
+# A broken selection never leaves the collector idling (#235)
+# ---------------------------------------------------------------------------
+
+def _main_env(config, tmp_path):
+    return {
+        "DB_PATH": str(tmp_path / "test.db"),
+        "REGULATORS_PATH": str(config / "regulators"),
+        "MODULES_PATH": str(config / "modules.yaml"),
+        "JURISDICTIONS_PATH": str(config / "jurisdictions.yaml"),
+        "TAXONOMY_PATH": "config/taxonomy.yaml",
+    }
+
+
+def test_collector_exits_on_a_misspelt_country_and_health_reports_it(config, tmp_path, caplog):
+    from collector import main as main_mod
+    from collector.storage import init_db
+    from mcpserver.queries import get_health
+
+    (config / "modules.yaml").write_text("version: 1\nmodules:\n  - id: fr\n  - id: franse\n")
+    with patch.dict(os.environ, _main_env(config, tmp_path)):
+        with patch.object(main_mod.sys, "argv", ["collector", "--once"]):
+            with pytest.raises(SystemExit) as exc:
+                main_mod.main()
+    assert exc.value.code == 1
+    assert "'franse'" in caplog.text and "did you mean `fr`" in caplog.text
+    health = get_health(init_db(str(tmp_path / "test.db")))
+    assert health["status"] == "config_error" and "'franse'" in health["config_error"]
+
+    # Fixing the file clears it on the next start.
+    (config / "modules.yaml").write_text("version: 1\nmodules:\n  - id: fr\n")
+    with patch.dict(os.environ, _main_env(config, tmp_path)):
+        with patch.object(main_mod.sys, "argv", ["collector", "--once"]):
+            try:
+                main_mod.main()
+            except (Exception, SystemExit):
+                pass  # the fixture registry has no reachable sources; only the stored error matters here
+    assert get_health(init_db(str(tmp_path / "test.db")))["config_error"] is None

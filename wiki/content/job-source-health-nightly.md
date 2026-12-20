@@ -19,7 +19,7 @@ Runs on `ubuntu-latest` at 03:00 UTC daily (`0 3 * * *`), three hours clear of t
 
 ## Outputs and side effects
 
-Every run writes a compact report to the job summary: counts, then a table of failed, blocked and warned sources with the reason. By default no issues are filed. Set the repository variable `SOURCE_HEALTH_ISSUE_SCOPE` (Settings, Secrets and variables, Actions, Variables) to the regulators whose failures should open, update and close `source-health:` issues, in the module-list form: `gb/*`, `eu/*`, `se-fi`, or `*` for everything. A source outside the scope is listed in the summary only.
+Every run writes a compact report to the job summary: counts, then a table of failed, blocked and warned sources with the reason. By default no issues are filed. Set the repository variable `SOURCE_HEALTH_ISSUE_SCOPE` (Settings, Secrets and variables, Actions, Variables) to the regulators whose failures should open, update and close `source-health:` issues, in the module-list form: `gb`, `se` (a country brings the EU-wide bodies above it), `se-fi`, or `*` for everything. A source outside the scope is listed in the summary only.
 
 The workflow keeps `issues: write` even when the scope is empty. GitHub Actions `permissions` takes fixed access levels (`read`, `write`, `none`) and has no expression syntax, so it cannot depend on a variable; with an empty scope the script makes no `gh` call and never uses the permission. See [Source Health](script-source-health.md) for the matching rules.
 

@@ -13,9 +13,9 @@
     nothing at all &mdash; every regulator below is off.
   </p>
   <p class="fix">
-    Copy <code>config/modules.example.yaml</code> to <code>config/modules.yaml</code>, edit it and
-    restart the collector, or set <code>REGRADAR_COLLECT_ALL=true</code> to collect the whole
-    catalogue.
+    Run <code>reg-radar setup</code> to choose your countries (or copy
+    <code>config/modules.example.yaml</code> to <code>config/modules.yaml</code> and list country
+    ids such as <code>se</code>), then restart the collector. <code>*</code> selects everything.
   </p>
 </div>
 {% elif mode == "invalid" %}
@@ -28,11 +28,6 @@
 <p class="note">
   The regulator catalogue could not be read, so module state is unknown here. Check that
   <code>config/</code> is mounted into this container.
-</p>
-{% elif mode == "collect_all" %}
-<p class="note">
-  No <code>{{ modules_path }}</code>, and <code>REGRADAR_COLLECT_ALL</code> is set &mdash; every
-  regulator in the catalogue is collected except those the registry marks broken.
 </p>
 {% else %}
 <p class="note">

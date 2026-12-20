@@ -37,8 +37,7 @@ logger = logging.getLogger(__name__)
 # branch plus the "your file is broken" case the collector handles by
 # exiting (a web server must not).
 SELECTION = "selection"          # config/modules.yaml present, collect its selection
-COLLECT_ALL = "collect_all"      # absent + REGRADAR_COLLECT_ALL=true
-UNCONFIGURED = "unconfigured"    # absent, no env var - collecting nothing at all
+UNCONFIGURED = "unconfigured"    # absent - collecting nothing at all
 INVALID = "invalid"              # present but structurally broken
 UNKNOWN = "unknown"              # the registry itself could not be read - state is unknowable
 
@@ -50,10 +49,6 @@ TWO_FILTER_LINE = (
     "Changing a profile is instant and reversible - changing a module is not, "
     "because nothing is collected while it is off and most feeds cannot be backfilled."
 )
-
-
-def _env_flag(name: str) -> bool:
-    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 class ModuleState:
@@ -105,14 +100,7 @@ def load_module_state(regulators_path: str, modules_path: str, jurisdictions_pat
         return ModuleState(UNKNOWN, [], {}, modules_path)
 
     if not os.path.exists(modules_path):
-        mode = COLLECT_ALL if _env_flag("REGRADAR_COLLECT_ALL") else UNCONFIGURED
-        # COLLECT_ALL selects the whole registry; UNCONFIGURED selects
-        # nothing, which is what a brand-new install sees on first load.
-        selected = (
-            {r["id"]: {"id": r["id"], "schedule": None, "on_enable": None} for r in registry}
-            if mode == COLLECT_ALL else {}
-        )
-        return ModuleState(mode, registry, selected, modules_path)
+        return ModuleState(UNCONFIGURED, registry, {}, modules_path)
 
     try:
         doc = _load_modules_file(modules_path)
@@ -125,10 +113,10 @@ def load_module_state(regulators_path: str, modules_path: str, jurisdictions_pat
 
 def enable_hint(jurisdiction: str, unselected_ids: set[str], registry_ids_in_jurisdiction: set[str]) -> str:
     """The id to name in the "turn this on" instruction: the jurisdiction
-    wildcard when the whole jurisdiction is off, otherwise the regulators
+    id when the whole jurisdiction is off, otherwise the regulators
     themselves - so the instruction is never wider than what is missing."""
     if unselected_ids >= registry_ids_in_jurisdiction:
-        return f"{jurisdiction}/*"
+        return jurisdiction
     return ", ".join(sorted(unselected_ids))
 
 

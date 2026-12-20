@@ -38,6 +38,7 @@ from collector.main import (
     load_regulators,
     source_backfill,
 )
+from regradar.selection import SelectionError, select
 from regradar.taxonomy import TaxonomyError, Taxonomy, load_jurisdictions
 
 # The §4.4 cadence defaults, as the README's "Suggested cadences" table
@@ -53,22 +54,6 @@ CADENCE_WEEKLY = "0 6 * * 1"      # page_watch statute trackers: change ~3x/year
 # exists for. # ASSUMPTION: 25 is a threshold, not a measured constant; the
 # only source in the registry under it today is us-occ/news (10).
 _TINY_RETENTION = 25
-
-# Jurisdiction groups for `setup`'s first question. Each is a root id in
-# config/jurisdictions.yaml plus its descendants; anything not covered gets
-# its own group, so a jurisdiction added later shows up rather than
-# vanishing.
-# ASSUMPTION: the issue's "EEA / UK / US / APAC / Middle East /
-# International" maps onto the roots this registry actually has (there is no
-# separate `eea` id - EEA-EFTA states parent onto `eu`).
-GROUP_ROOTS = [
-    ("eu", "EU / EEA"),
-    ("gb", "United Kingdom"),
-    ("us", "United States"),
-    ("sg", "Asia-Pacific"),
-    ("ae", "Middle East"),
-    ("intl", "International standard-setting bodies"),
-]
 
 _HEADER = """\
 # Module selection - which regulators this install actually collects.
@@ -102,28 +87,17 @@ def load_context(args) -> tuple[list[dict], Taxonomy]:
     return regulators, taxonomy
 
 
-def group_jurisdictions(regulators: list[dict], taxonomy: Taxonomy) -> list[dict]:
-    """[{id, name, jurisdictions, regulators}] - the registry split into the
-    groups `setup` offers, in GROUP_ROOTS order, skipping empty ones."""
-    by_jurisdiction: dict[str, list[dict]] = {}
-    for reg in regulators:
-        by_jurisdiction.setdefault((reg.get("jurisdiction") or "").lower(), []).append(reg)
-
-    groups, claimed = [], set()
-    for root, name in GROUP_ROOTS:
-        members = [root, *taxonomy.descendants(root)]
-        regs = [r for j in members for r in by_jurisdiction.get(j, [])]
-        claimed.update(members)
-        if regs:
-            groups.append({"id": root, "name": name, "jurisdictions": members, "regulators": regs})
-    for jurisdiction in sorted(set(by_jurisdiction) - claimed):
-        groups.append({
-            "id": jurisdiction,
-            "name": taxonomy.jurisdiction_name(jurisdiction) or jurisdiction,
-            "jurisdictions": [jurisdiction],
-            "regulators": by_jurisdiction[jurisdiction],
-        })
-    return groups
+def country_options(regulators: list[dict], taxonomy: Taxonomy) -> list[dict]:
+    """[{id, name, own, total}] for every jurisdiction that has regulators:
+    `own` is its own regulators, `total` is what choosing it selects (its own
+    plus its ancestors' - regradar.selection's one meaning)."""
+    out = []
+    for j in sorted(taxonomy.jurisdiction_ids()):
+        chosen = select(regulators, taxonomy, [(j, "")])
+        own = sum(1 for r in regulators if (r.get("jurisdiction") or "").lower() == j)
+        if own:
+            out.append({"id": j, "name": taxonomy.jurisdiction_name(j), "own": own, "total": len(chosen)})
+    return out
 
 
 def collectable_sources(reg: dict, labels: list[str] | None = None) -> list[dict]:
@@ -299,16 +273,22 @@ def entry_for(reg_or_id, labels: list[str] | None = None, regulator: dict | None
 # --------------------------------------------------------------------------
 
 def _cmd_list(args, regulators, taxonomy) -> int:
+    if args.jurisdictions:
+        print(f"{'ID':<10} {'NAME':<34} {'OWN':>4} {'SELECTED':>9}   (choosing an id selects its own regulators plus its ancestors')")
+        for o in country_options(regulators, taxonomy):
+            print(f"{o['id']:<10} {o['name']:<34} {o['own']:>4} {o['total']:>9}")
+        print(f"\n`*` selects everything ({len(regulators)} regulators). Several countries: list them, e.g. `se mt`.")
+        return 0
     doc = read_doc(args.modules_path)
     if doc is None:
         print(f"No module selection at {args.modules_path} - this install collects nothing.")
-        print("Run `reg-radar setup` to choose, or `reg-radar modules enable <id|jurisdiction/*>`.")
+        print("Run `reg-radar setup` to choose, or `reg-radar modules enable <country ids | regulator ids | *>`.")
         return 0
 
     selected = {r["id"]: r for r in resolve(regulators, doc, args)}
     by_id = {r["id"]: r for r in regulators}
     print(f"{args.modules_path}: {len(selected)} of {len(regulators)} registry regulator(s) selected\n")
-    print(f"{'REGULATOR':<20} {'JURIS':<8} {'CADENCE':<14} {'ON_ENABLE':<14} {'VIA':<12} STATE")
+    print(f"{'REGULATOR':<20} {'JURIS':<8} {'CADENCE':<14} {'ON_ENABLE':<14} {'VIA':<12} {'WHY':<18} STATE")
     forced = []
     for reg_id in sorted(selected):
         reg, module = selected[reg_id], selected[reg_id]["module"]
@@ -322,7 +302,7 @@ def _cmd_list(args, regulators, taxonomy) -> int:
         print(
             f"{reg_id:<20} {(reg.get('jurisdiction') or ''):<8} "
             f"{(module.get('schedule') or 'SCHEDULE env'):<14} "
-            f"{(module.get('on_enable') or 'new_only'):<14} {module['id']:<12} {state}"
+            f"{(module.get('on_enable') or 'new_only'):<14} {module['id']:<12} {reg['why'][0]:<18} {state}"
         )
 
     for reg_id in forced:
@@ -378,7 +358,7 @@ def _cmd_enable(args, regulators, taxonomy) -> int:
         if entry is None:
             # A named regulator gets its §4.4 cadence for the same reason
             # setup writes them: nobody should have to know the OCC needs
-            # four-hourly polling. A wildcard gets the default - the
+            # four-hourly polling. A country gets the default - the
             # regulators under it are not all one cadence.
             entry = entry_for(module_id, None, by_id.get(module_id))
             doc["modules"].append(entry)
@@ -423,20 +403,20 @@ def _cmd_disable(args, regulators, taxonomy) -> int:
         doc["modules"] = [e for e in doc["modules"] if e["id"] != args.module_id]
         removed = [r for r in resolved.values() if r["module"]["id"] == args.module_id]
     else:
-        # Selected through a wildcard. Removing one regulator from `eu/*`
-        # is only expressible by expanding the wildcard, so do that and say
-        # so - the alternative is refusing a request the schema can express.
+        # Selected through a jurisdiction (or `*`) entry. Removing one
+        # regulator from it is only expressible by expanding the entry into
+        # named regulators, so do that and say so.
         winner = target["module"]["id"]
         covered = [r for r in resolved.values() if r["module"]["id"] == winner]
         source = next(e for e in doc["modules"] if e["id"] == winner)
         replacement = [{**source, "id": r["id"]} for r in covered if r["id"] != args.module_id]
         doc["modules"] = [e for e in doc["modules"] if e["id"] != winner] + replacement
         removed = [target]
-        print(f"{args.module_id} was selected through the wildcard {winner}, which has been expanded "
+        print(f"{args.module_id} was selected through the entry {winner}, which has been expanded "
               f"into {len(replacement)} explicit module(s) so it can be dropped.")
         by_name = sum(1 for r in covered if r["id"] != args.module_id and not r.get("enabled", True))
         if by_name:
-            # Expanding names every regulator the wildcard swept up, which
+            # Expanding names every regulator the entry swept up, which
             # promotes the registry's `enabled: false` override from a DEBUG
             # line to a WARNING for each - the same override, no longer
             # silent. Said here rather than left to be discovered in the log.
@@ -485,28 +465,10 @@ def _confirm(prompt: str) -> bool:
     return _ask(f"{prompt} [y/N]").lower() in ("y", "yes")
 
 
-def _pick(items: list, label) -> list:
-    """Numbered multi-select. Blank or `all` takes everything, which is the
-    answer most people want at 62 regulators."""
-    for i, item in enumerate(items, 1):
-        print(f"  {i:>2}. {label(item)}")
-    while True:
-        answer = _ask("Numbers (comma-separated), or blank/all for every one:", "all").lower()
-        if answer in ("all", "*"):
-            return list(items)
-        try:
-            chosen = [items[int(n) - 1] for n in answer.replace(",", " ").split()]
-        except (ValueError, IndexError):
-            print("  Not a valid selection - try again.")
-            continue
-        if chosen:
-            return chosen
-
-
 def _cmd_setup(args, regulators, taxonomy) -> int:
     if not sys.stdin.isatty():
         print("reg-radar setup is interactive. For scripted installs use "
-              "`reg-radar modules enable <id|jurisdiction/*>`.", file=sys.stderr)
+              "`reg-radar modules enable <country ids | regulator ids | *>`.", file=sys.stderr)
         return 1
 
     existing = read_doc(args.modules_path)
@@ -523,28 +485,34 @@ def _cmd_setup(args, regulators, taxonomy) -> int:
             print("Left unchanged.")
             return 0
 
-    groups = group_jurisdictions(regulators, taxonomy)
-    print("\nWhich jurisdictions do you want to collect?")
-    chosen_groups = _pick(groups, lambda g: f"{g['name']} ({len(g['regulators'])} regulators)")
-
-    selection: list[tuple[dict, list[str] | None]] = []
-    entries: list[dict] = []
-    for group in chosen_groups:
-        print(f"\n{group['name']}: {len(group['regulators'])} regulator(s).")
-        if _confirm("Take all of them?"):
-            entries.append(entry_for(f"{group['id']}/*"))
-            selection.extend((r, None) for r in group["regulators"])
+    options = country_options(regulators, taxonomy)
+    print("\nWhich countries do you operate in? Choosing a country collects its own regulators "
+          "plus the ones that apply to it (for example the EU-wide bodies for an EU country), "
+          "never other countries.\n")
+    print(f"  {'ID':<10} {'NAME':<30} {'OWN':>4} {'SELECTED':>9}")
+    for o in options:
+        print(f"  {o['id']:<10} {o['name']:<30} {o['own']:>4} {o['total']:>9}")
+    while True:
+        answer = _ask("\nCountry ids separated by spaces (e.g. gb se), or * for everything:")
+        chosen_ids = answer.replace(",", " ").split()
+        if not chosen_ids:
+            print("  Nothing entered.")
             continue
-        for reg in _pick(sorted(group["regulators"], key=lambda r: r["id"]),
-                         lambda r: f"{r['id']:<18} {r.get('name') or ''}"):
-            labels = [s.get("label") for s in collectable_sources(reg)]
-            if len(labels) > 1 and _confirm(f"  Narrow {reg['id']}'s {len(labels)} sources?"):
-                labels = _pick(labels, lambda label: label)
-                entries.append(entry_for(reg["id"], labels, reg))
-                selection.append((reg, labels))
-            else:
-                entries.append(entry_for(reg["id"], None, reg))
-                selection.append((reg, None))
+        try:
+            chosen = select(regulators, taxonomy, [(c, "your answer") for c in chosen_ids])
+        except SelectionError as e:
+            print(e)
+            continue
+        if chosen_ids == ["*"] and not _confirm(f"`*` is all {len(regulators)} regulators. Collect them all?"):
+            continue
+        break
+    by_id = {r["id"]: r for r in regulators}
+    print(f"\nThat selects {len(chosen)} regulator(s):")
+    for reg_id in sorted(chosen):
+        print(f"  {reg_id:<20} {chosen[reg_id][0][1]}")
+
+    selection: list[tuple[dict, list[str] | None]] = [(by_id[i], None) for i in chosen]
+    entries: list[dict] = [entry_for(c) for c in chosen_ids]
 
     if not entries:
         print("\nNothing selected - no file written.")
@@ -572,16 +540,16 @@ def _cmd_setup(args, regulators, taxonomy) -> int:
                 for label, reason in reasons:
                     print(f"  {reg_id}/{label}: {reason}.")
             by_id = {r["id"]: r for r in regulators}
-            wildcards = {e["id"] for e in entries if e["id"].endswith("/*")}
+            broad = {e["id"] for e in entries if e["id"] not in by_id}
             for reg_id in sorted(blocked):
                 entry = next((e for e in entries if e["id"] == reg_id), None)
                 if entry is None:
                     entry = entry_for(reg_id, None, by_id[reg_id])
                     entries.append(entry)
                 entry["on_enable"] = "new_only"
-            if wildcards:
+            if broad:
                 print("  (written as explicit `on_enable: new_only` entries, which override the "
-                      "wildcard they sit under.)")
+                      "country entry they sit under.)")
 
     doc = build_doc(entries, on_enable, backfill_from)
     print(f"\nThis will collect {len(selection)} regulator(s) via {len(entries)} module entry/entries:")
@@ -621,7 +589,7 @@ def _cmd_setup(args, regulators, taxonomy) -> int:
           f"(the default is {CADENCE_DAILY}). To collect immediately: "
           "`docker compose exec collector python -m collector.main --once`.")
     print("To change the selection later: `reg-radar modules list`, then `reg-radar modules "
-          "enable <id|jurisdiction/*>` or `reg-radar modules disable <id>` - or re-run "
+          "enable <country ids>` or `reg-radar modules disable <id>` - or re-run "
           "`reg-radar setup`.")
     return 0
 
@@ -650,19 +618,21 @@ def add_subparser(subparsers: argparse._SubParsersAction) -> None:
     listing = sub.add_parser("list", help="Show the current selection, cadence and on_enable")
     _add_common(listing)
     listing.add_argument("--all", action="store_true", help="Also list registry regulators that are not selected")
+    listing.add_argument("--jurisdictions", action="store_true",
+                         help="List the jurisdiction ids you can choose, with names and regulator counts")
     listing.set_defaults(func=run)
 
-    enable = sub.add_parser("enable", help="Select a regulator or a jurisdiction wildcard (us/*)")
+    enable = sub.add_parser("enable", help="Select countries or regulators: a jurisdiction id (se: its regulators plus the EU-wide ones), a regulator id, or *")
     _add_common(enable)
     enable.add_argument("module_ids", nargs="+", metavar="module_id",
-                        help="One or more regulator ids (uk-fca) or jurisdiction wildcards ('us/*'); "
+                        help="One or more jurisdiction ids (se gb), regulator ids (uk-fca) or * for everything; "
                              "trailing commas are ignored, so the web UI's hint pastes straight in")
     enable.add_argument("--on-enable", help="new_only | backfill_all | backfill_from=<YYYY-MM-DD>")
     enable.set_defaults(func=run)
 
     disable = sub.add_parser("disable", help="Drop a regulator from the selection")
     _add_common(disable)
-    disable.add_argument("module_id", help="A regulator id, or a jurisdiction wildcard already in the file")
+    disable.add_argument("module_id", help="A regulator id, or a jurisdiction id already in the file")
     disable.set_defaults(func=run)
 
 

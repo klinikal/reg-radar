@@ -25,6 +25,7 @@ from datetime import date, datetime, timezone
 
 import yaml
 
+from regradar.selection import SelectionError, select
 from regradar.taxonomy import Taxonomy, TaxonomyError, load_jurisdictions
 
 logger = logging.getLogger(__name__)
@@ -48,7 +49,8 @@ def _load_regulators_file(path: str) -> list[dict]:
 
 
 def load_regulators(config_path: str, modules_path: str | None = None,
-                    jurisdictions_path: str = "/app/config/jurisdictions.yaml") -> list[dict]:
+                    jurisdictions_path: str = "/app/config/jurisdictions.yaml",
+                    on_config_error=None) -> list[dict]:
     """A directory loads and concatenates every `*.yaml` in it (the
     per-jurisdiction split, e.g. config/regulators/mt.yaml); a single file
     path still works for migration compatibility. Fails loudly (matching
@@ -60,11 +62,14 @@ def load_regulators(config_path: str, modules_path: str | None = None,
     `modules_path` opts into user-owned module selection (issue #48). It is
     None for every caller that wants the whole registry regardless of what
     the operator collects - the backfill scripts, source_health, reclassify -
-    and only the collector daemon passes it. With it set, three states:
+    and only the collector daemon passes it. With it set, two states:
 
     | modules.yaml present | collect exactly what it selects              |
-    | absent, REGRADAR_COLLECT_ALL=true | whole registry (pre-#48 behaviour) |
-    | absent, no env var   | collect nothing, one line pointing at setup  |
+    | absent               | collect nothing, one line pointing at setup  |
+
+    A selection that cannot be applied (a misspelt country, a bad key) is
+    passed to `on_config_error(message)` if given, logged, and exits 1: the
+    collector never idles on a broken selection.
     """
     if os.path.isdir(config_path):
         # A leading underscore (config/regulators/_template.yaml) marks a
@@ -129,32 +134,25 @@ def load_regulators(config_path: str, modules_path: str | None = None,
             return _resolve_modules(regulators, doc, jurisdictions_path, modules_path)
         except BackfillNotSupportedError as e:
             logger.error("%s", e)
+            if on_config_error:
+                on_config_error(str(e))
             sys.exit(1)
         except ModulesConfigError as e:
             # Same contract as every other bad config file in this module:
             # a readable message naming the offending entry and a clean
             # exit, never a traceback and never a half-configured run.
             logger.error("Invalid module configuration: %s", e)
+            if on_config_error:
+                on_config_error(f"Invalid module configuration: {e}")
             sys.exit(1)
-
-    if _env_flag("REGRADAR_COLLECT_ALL"):
-        logger.info(
-            "No %s and REGRADAR_COLLECT_ALL is set - collecting every regulator in the registry",
-            modules_path,
-        )
-        return regulators
 
     logger.info(
         "No module selection at %s, so nothing will be collected. Run `reg-radar setup` to choose "
-        "which regulators to collect, or set REGRADAR_COLLECT_ALL=true to collect the whole registry. "
+        "which countries to collect (or put `*` in config/modules.yaml for everything). "
         "See the README's Modules section.",
         modules_path,
     )
     return []
-
-
-def _env_flag(name: str) -> bool:
-    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 MODULE_ON_ENABLE_VALUES = ("new_only", "backfill_from", "backfill_all")
@@ -407,8 +405,8 @@ def _load_modules_file(path: str) -> dict:
 
 def _resolve_modules(regulators: list[dict], doc: dict, jurisdictions_path: str,
                      modules_path: str) -> list[dict]:
-    """Applies the resolution order - defaults -> jurisdiction wildcard ->
-    explicit module id -> `sources:` - narrower always winning, and returns
+    """Applies the resolution order - defaults -> jurisdiction or `*` entry ->
+    regulator named by id -> `sources:` - narrower always winning, and returns
     shallow copies of the selected regulators with their `sources` trimmed
     to the selection and a resolved `module` block attached.
 
@@ -418,8 +416,10 @@ def _resolve_modules(regulators: list[dict], doc: dict, jurisdictions_path: str,
     the source is broken or blocked, not a user statement about wanting it.
     Actually skipping it stays in run_collection() as before; this only
     surfaces the override, and only when the operator asked for that thing
-    by name - a wildcard sweeping up the 50-odd deliberately disabled MFSA
-    circular categories is not an overridden request and stays at DEBUG.
+    by name - a jurisdiction or `*` sweeping up the 50-odd deliberately
+    disabled MFSA circular categories is not an overridden request and stays
+    at DEBUG. Which regulators an entry selects is regradar.selection's
+    decision (one meaning, shared with the mirror and the issue scope).
     """
     try:
         # Only the jurisdiction graph is needed (descendants/ancestors), and
@@ -427,29 +427,17 @@ def _resolve_modules(regulators: list[dict], doc: dict, jurisdictions_path: str,
         # would be dead weight here.
         taxonomy = Taxonomy(0, {}, load_jurisdictions(jurisdictions_path))
     except TaxonomyError as e:
-        raise ModulesConfigError(f"cannot expand jurisdiction wildcards: {e}") from e
+        raise ModulesConfigError(f"cannot read the jurisdiction graph: {e}") from e
 
-    by_id = {reg["id"]: reg for reg in regulators}
-    known_jurisdictions = taxonomy.jurisdiction_ids()
-
-    exact: dict[str, dict] = {}
-    wildcard: dict[str, dict] = {}
-    for entry in doc["modules"]:
-        module_id = entry["id"].strip()
-        if module_id.endswith("/*"):
-            base = module_id[:-2].lower()
-            if base not in known_jurisdictions:
-                raise ModulesConfigError(
-                    f"{modules_path}: module {module_id!r} names unknown jurisdiction {base!r} "
-                    f"(known ids are in {jurisdictions_path})"
-                )
-            wildcard[base] = entry
-        elif module_id not in by_id:
-            raise ModulesConfigError(
-                f"{modules_path}: unknown module id {module_id!r} - no regulator with that id in the registry"
-            )
-        else:
-            exact[module_id] = entry
+    # What an entry selects is decided by regradar.selection, the same
+    # function the mirror scope and the issue scope use.
+    entries = [(e["id"].strip(), f"{modules_path}, entry {i}") for i, e in enumerate(doc["modules"], 1)]
+    try:
+        chosen = select(regulators, taxonomy, entries, check_enabled=True)
+    except SelectionError as e:
+        raise ModulesConfigError(str(e)) from None
+    by_entry = {e["id"].strip(): e for e in doc["modules"]}
+    exact = {i: by_entry[i] for i in by_entry if i in {r["id"] for r in regulators}}
 
     defaults = doc["defaults"]
     selected: list[dict] = []
@@ -457,16 +445,14 @@ def _resolve_modules(regulators: list[dict], doc: dict, jurisdictions_path: str,
 
     for reg in regulators:
         reg_id = reg["id"]
-        jurisdiction = (reg.get("jurisdiction") or "").lower()
-        # ancestors() is nearest-first, so the first wildcard that matches is
-        # the narrowest one: `fr/*` beats `eu/*` for the AMF.
-        matched_wildcard = next(
-            (wildcard[base] for base in (jurisdiction, *taxonomy.ancestors(jurisdiction)) if base in wildcard),
-            None,
-        )
-        entry = exact.get(reg_id) or matched_wildcard
-        if entry is None:
+        why = chosen.get(reg_id)
+        if not why:
             continue
+        # A regulator named outright wins; otherwise the first entry in file
+        # order that selects it.
+        winner = next((w for w in why if w[0] == reg_id), why[0])
+        entry = by_entry[winner[0]]
+        matched_wildcard = None if winner[0] == reg_id else entry
 
         resolved = {"id": entry["id"]}
         for key in ("schedule", "on_enable", "backfill_from"):
@@ -486,9 +472,8 @@ def _resolve_modules(regulators: list[dict], doc: dict, jurisdictions_path: str,
         # won, so a wildcard's `sources:` list isn't reported as unknown just
         # because a narrower entry overrode it for the regulator that has
         # that label.
-        for matched in (entry, matched_wildcard):
-            if matched is not None:
-                labels_seen.setdefault(matched["id"], set()).update(s.get("label") for s in all_sources)
+        for entry_id, _ in why:
+            labels_seen.setdefault(by_entry[entry_id]["id"], set()).update(s.get("label") for s in all_sources)
         wanted = entry.get("sources")
         sources = all_sources if wanted is None else [s for s in all_sources if s.get("label") in wanted]
 
@@ -531,7 +516,7 @@ def _resolve_modules(regulators: list[dict], doc: dict, jurisdictions_path: str,
                 f"{modules_path}: module '{entry['id']}'", resolved["backfill_from"]
             )
 
-        selected.append({**reg, "sources": sources, "module": resolved})
+        selected.append({**reg, "sources": sources, "module": resolved, "why": [w for _, w in why]})
 
     for entry in doc["modules"]:
         wanted = entry.get("sources")

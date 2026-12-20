@@ -436,15 +436,37 @@ def test_disabling_is_refused_without_allow_delete_and_removes_exactly_its_rows(
     assert _counts(url, schema)["regulators"] == 3
 
 
-def test_unknown_jurisdiction_or_regulator_is_an_error_listing_known_values(pg, source, capsys):
+def test_unknown_values_are_all_reported_with_suggestions_and_nothing_is_touched(pg, source, capsys, tmp_path):
     url, schema = pg
     _scope_db(source)
-    assert _run(source, schema, "--jurisdiction", "zz") == 1
+    cfg = tmp_path / "mirror.yaml"
+    cfg.write_text("jurisdictions: [eu, sweeden]\nregulators: [r9]\n")
+    assert _run(source, schema, "--config", str(cfg)) == 1
     err = capsys.readouterr().err
-    assert "unknown jurisdiction: zz. Known jurisdictions: eu, gb, se" in err
+    assert "'sweeden'" in err and "did you mean `se`" in err and f"{cfg}, jurisdictions entry 2" in err
+    assert "'r9'" in err  # all bad values in one go
+    assert _run(source, schema, "--jurisdiction", "sweden") == 1
+    err = capsys.readouterr().err
+    assert "'sweden' (the --jurisdiction flag): did you mean `se`" in err
     assert _run(source, schema, "--regulator", "nope") == 1
-    assert "unknown regulator: nope. Known regulators: r1, r2, r3" in capsys.readouterr().err
+    assert "'nope'" in capsys.readouterr().err
     assert _query(url, "SELECT count(*) FROM information_schema.schemata WHERE schema_name = %s", (schema,))[0][0] == 0
+
+
+def test_a_country_brings_its_ancestors_never_its_siblings(pg, source):
+    url, schema = pg
+    _scope_db(source)  # r1 eu, r2 gb, r3 se
+    assert _run(source, schema, *_flags("se")) == 0
+    assert _regs(url, schema) == ["r1", "r3"]  # Sweden plus the EU-wide body; not the UK
+    assert dict(_query(url, f'SELECT id, mirrored FROM "{schema}".regulators')) == {"r1": True, "r2": False, "r3": True}
+
+
+def test_dry_run_says_why_each_regulator_is_selected(pg, source, capsys):
+    url, schema = pg
+    _scope_db(source)
+    assert _run(source, schema, *_flags("se"), "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "r3" in out and "jurisdiction se" in out and "ancestor of se" in out
 
 
 def test_config_file_flags_override_regulator_and_exclude(pg, source, tmp_path):

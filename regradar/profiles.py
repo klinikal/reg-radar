@@ -13,6 +13,8 @@ import os
 
 import yaml
 
+from regradar.selection import SelectionError, jurisdiction_closure, validate
+
 INSTRUMENT_AXIS = "instrument"
 DOCUMENT_TYPE_AXIS = "document_type"
 
@@ -79,11 +81,11 @@ def load_profile(name_or_path: str, taxonomy, activities: dict, profiles_dir: st
         raise ProfileError(f"{path}: must be a mapping")
 
     jurisdiction_entries = list(data.get("jurisdictions") or [])
-    known_jurisdictions = taxonomy.jurisdiction_ids()
-    for entry in jurisdiction_entries:
-        base = entry[:-2] if entry.endswith("/*") else entry
-        if base.lower() not in known_jurisdictions:
-            raise ProfileError(f"{path}: unknown jurisdiction '{entry}'")
+    try:
+        validate([(str(e), f"{path}, jurisdictions entry {i}") for i, e in enumerate(jurisdiction_entries, 1)],
+                 [], taxonomy)
+    except SelectionError as e:
+        raise ProfileError(str(e)) from None
 
     activity_entries = list(data.get("activities") or [])
     for aid in activity_entries:
@@ -144,19 +146,15 @@ def expand_profile(profile: dict, taxonomy, activities: dict) -> ExpandedProfile
     applied at query time by mcpserver.queries._profile_filter_conditions,
     against these already-expanded sets).
 
-    1. Jurisdiction set = union of each selected jurisdiction and its
-       ancestors; a "<id>/*" entry also adds every descendant of <id>.
+    1. Jurisdiction set = each selected jurisdiction and its ancestors
+       (regradar.selection.jurisdiction_closure, the one meaning of a
+       country everywhere); `*` means no jurisdiction filter. A profile is a
+       reading lens: it filters what was collected and never causes
+       collection.
     2. Instrument set = union of instruments from selected activities plus
        explicit `instruments`, minus `exclude_instruments`.
     """
-    jurisdiction_ids = set()
-    for entry in profile["jurisdictions"]:
-        wildcard = entry.endswith("/*")
-        base = (entry[:-2] if wildcard else entry).lower()
-        jurisdiction_ids.add(base)
-        jurisdiction_ids.update(taxonomy.ancestors(base))
-        if wildcard:
-            jurisdiction_ids.update(taxonomy.descendants(base))
+    jurisdiction_ids = jurisdiction_closure(profile["jurisdictions"], taxonomy) or set()
 
     instrument_ids = set()
     for aid in profile["activities"]:
