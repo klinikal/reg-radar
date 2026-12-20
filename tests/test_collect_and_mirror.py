@@ -452,3 +452,21 @@ def test_end_to_end_with_a_real_mirror(stub, monkeypatch):
     finally:
         with psycopg.connect(url, autocommit=True) as c:
             c.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_gate_runs_with_the_standard_library_only():
+    """The workflow calls --gate before `pip install`: importing the script and
+    running the gate must not need any third-party package."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    # -S and an empty PYTHONPATH: no site-packages, so only the standard library is importable.
+    result = subprocess.run(
+        [sys.executable, "-S", "-m", "scripts.collect_and_mirror", "--gate"],
+        cwd=repo, capture_output=True, text=True,
+        env={"PATH": "/usr/bin:/bin", "PYTHONPATH": ""},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ModuleNotFoundError" not in result.stderr
