@@ -15,11 +15,13 @@ Runs on `ubuntu-latest` at 03:00 UTC daily (`0 3 * * *`), three hours clear of t
 
 ## Inputs
 
-`REGULATORS_PATH=config/regulators`, `FLARESOLVERR_URL=http://localhost:8191`, `GH_TOKEN` (the workflow's own `github.token`).
+`REGULATORS_PATH=config/regulators`, `FLARESOLVERR_URL=http://localhost:8191`, `GH_TOKEN` (the workflow's own `github.token`), and `SOURCE_HEALTH_ISSUE_SCOPE` from the repository variable of the same name.
 
 ## Outputs and side effects
 
-The job has `issues: write` and `contents: read` permissions, implying `scripts.source_health` can open or update GitHub issues when a source fails. [UNVERIFIED] the exact issue-creation behaviour, that lives in `scripts/source_health.py` and isn't covered by this workflow file.
+Every run writes a compact report to the job summary: counts, then a table of failed, blocked and warned sources with the reason. By default no issues are filed. Set the repository variable `SOURCE_HEALTH_ISSUE_SCOPE` (Settings, Secrets and variables, Actions, Variables) to the regulators whose failures should open, update and close `source-health:` issues, in the module-list form: `gb/*`, `eu/*`, `se-fi`, or `*` for everything. A source outside the scope is listed in the summary only.
+
+The workflow keeps `issues: write` even when the scope is empty. GitHub Actions `permissions` takes fixed access levels (`read`, `write`, `none`) and has no expression syntax, so it cannot depend on a variable; with an empty scope the script makes no `gh` call and never uses the permission. See [Source Health](script-source-health.md) for the matching rules.
 
 ## How to run or invoke
 

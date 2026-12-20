@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
+from scripts import source_health
 
 from collector.adapters.http import BlockedFetchError
 from collector.schema import Item
@@ -515,7 +516,7 @@ def test_main_exits_nonzero_when_a_failure_could_not_be_reported():
     with patch("scripts.source_health.load_regulators", return_value=[]), \
          patch("collector.main.load_config", return_value={}), \
          patch("scripts.source_health.run_all_checks") as mock_run:
-        def fake_run(regs, cfg, file_issues=True, warnings=None, report_failures=None):
+        def fake_run(regs, cfg, file_issues=True, warnings=None, report_failures=None, **_):
             report_failures.append("es-cnmv/press_releases")
             return {"es-cnmv/press_releases": "timed out"}
         mock_run.side_effect = fake_run
@@ -532,12 +533,114 @@ def test_main_no_file_issues_flag_is_honoured_as_a_dry_run():
     assert mock_run.call_args.kwargs["file_issues"] is False
 
 
-def test_main_defaults_to_filing_issues():
+def test_main_defaults_to_filing_nothing(monkeypatch):
+    monkeypatch.delenv("SOURCE_HEALTH_ISSUE_SCOPE", raising=False)
     with patch("scripts.source_health.load_regulators", return_value=[]), \
          patch("collector.main.load_config", return_value={}), \
          patch("scripts.source_health.run_all_checks", return_value={}) as mock_run:
         assert main([]) == 0
+    assert mock_run.call_args.kwargs["file_issues"] is False
+
+
+def test_main_wildcard_scope_files_for_every_regulator():
+    with patch("scripts.source_health.load_regulators", return_value=[]), \
+         patch("collector.main.load_config", return_value={}), \
+         patch("scripts.source_health.run_all_checks", return_value={}) as mock_run:
+        assert main(["--issue-scope", "*"]) == 0
     assert mock_run.call_args.kwargs["file_issues"] is True
+    assert mock_run.call_args.kwargs["issue_regulators"] is None
+
+
+def test_main_no_file_issues_beats_a_scope():
+    with patch("scripts.source_health.load_regulators", return_value=[]), \
+         patch("collector.main.load_config", return_value={}), \
+         patch("scripts.source_health.run_all_checks", return_value={}) as mock_run:
+        main(["--issue-scope", "*", "--no-file-issues"])
+    assert mock_run.call_args.kwargs["file_issues"] is False
+
+
+def test_scope_default_comes_from_the_environment(monkeypatch):
+    monkeypatch.setenv("SOURCE_HEALTH_ISSUE_SCOPE", "*")
+    assert source_health.parse_args([]).issue_scope == "*"
+
+
+_REGS = [
+    {"id": "uk-fca", "jurisdiction": "gb", "sources": [{"label": "a"}]},
+    {"id": "se-fi", "jurisdiction": "se", "sources": [{"label": "a"}]},
+    {"id": "esma", "jurisdiction": "eu", "sources": [{"label": "a"}]},
+]
+_JURIS = "config/jurisdictions.yaml"
+
+
+def test_scope_empty_is_no_regulators():
+    assert source_health.resolve_issue_scope("", _REGS, _JURIS) == set()
+    assert source_health.resolve_issue_scope(None, _REGS, _JURIS) == set()
+
+
+def test_scope_star_means_all():
+    assert source_health.resolve_issue_scope("gb/*, *", _REGS, _JURIS) is None
+
+
+def test_scope_matches_jurisdiction_wildcards_and_ids():
+    assert source_health.resolve_issue_scope("gb/*", _REGS, _JURIS) == {"uk-fca"}
+    assert source_health.resolve_issue_scope("gb/* se-fi", _REGS, _JURIS) == {"uk-fca", "se-fi"}
+    assert source_health.resolve_issue_scope("esma,eu/*", _REGS, _JURIS) == {"esma", "se-fi"}  # eu/* includes member states
+
+
+def test_scope_rejects_an_unknown_id():
+    from regradar.registry import ModulesConfigError
+    with pytest.raises(ModulesConfigError):
+        source_health.resolve_issue_scope("nope", _REGS, _JURIS)
+
+
+def _two_regulators():
+    return [
+        {"id": "r1", "sources": [{"label": "a", "type": "rss"}]},
+        {"id": "r2", "sources": [{"label": "a", "type": "rss"}]},
+    ]
+
+
+def test_scope_files_only_inside_and_closes_recovered_inside():
+    outcomes = {"r1": "boom", "r2": "boom"}
+    calls = []
+    with patch("scripts.source_health.check_source", side_effect=lambda r, *a, **k: outcomes[r["id"]]), \
+         patch("scripts.source_health.ensure_issue_label"), \
+         patch("scripts.source_health.open_or_update_issue",
+               side_effect=lambda r, *a, **k: calls.append(("open", r)) or True), \
+         patch("scripts.source_health.close_issue_if_open",
+               side_effect=lambda r, *a, **k: calls.append(("close", r)) or True):
+        run_all_checks(_two_regulators(), {}, file_issues=True, issue_regulators={"r1"})
+        outcomes["r1"] = None
+        run_all_checks(_two_regulators(), {}, file_issues=True, issue_regulators={"r1"})
+    assert calls == [("open", "r1"), ("close", "r1")]
+
+
+def test_main_with_no_scope_never_calls_gh(monkeypatch, capsys):
+    monkeypatch.delenv("SOURCE_HEALTH_ISSUE_SCOPE", raising=False)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    with patch("scripts.source_health.load_regulators", return_value=_two_regulators()), \
+         patch("collector.main.load_config", return_value={}), \
+         patch("scripts.source_health.check_source", side_effect=["boom", None]), \
+         patch("scripts.source_health._gh") as gh, \
+         patch("scripts.source_health.subprocess.run") as run:
+        assert main([]) == 0
+    gh.assert_not_called()
+    run.assert_not_called()
+    assert "| r1/a | failed | boom | summary only |" in capsys.readouterr().out
+
+
+def test_report_goes_to_the_step_summary_file(monkeypatch, tmp_path):
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    text = source_health.render_report(
+        {"r1/a": "boom | pipe", "r2/b": "403 for x", "r3/c": None},
+        {"r3/c": ["stale"]}, {"r2/b"}, {"r1"}, True)
+    source_health.write_report(text)
+    out = summary.read_text()
+    assert "3 checked, 1 failed, 1 blocked, 1 warned" in out
+    assert "| r1/a | failed | boom \\| pipe | filed |" in out
+    assert "| r2/b | blocked | 403 for x | summary only |" in out
+    assert "| r3/c | warned | stale | summary only |" in out
 
 
 def test_main_returns_nonzero_when_every_checked_source_fails():
