@@ -17,6 +17,9 @@ test = [
     "pytest==9.1.1",
     "jsonschema==4.26.0",
 ]
+mirror = [
+    "psycopg[binary]==3.3.10",
+]
 llm = [
     "anthropic==0.69.0",
     "openai==1.109.1",
@@ -25,6 +28,9 @@ llm = [
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools.package-data]
+regradar = ["mirror.sql"]
 
 [tool.setuptools.packages.find]
 include = ["collector*", "mcpserver*", "webui*", "regradar*"]

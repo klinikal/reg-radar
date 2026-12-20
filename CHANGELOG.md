@@ -2,6 +2,10 @@
 
 All notable changes to reg-radar are documented here, grouped by day. Entries are outcome-focused (what changed and why it matters), not a commit-by-commit log — see `git log` for full detail.
 
+## 2026-12-20
+
+**The database can be mirrored to Postgres** (#225) — `python -m regradar.mirror --source <copy> --target-url-env <VAR>` copies items, labels, live classifications, artefact metadata, runs, source errors and the config-derived data (taxonomy, profiles, vocabularies) to a Postgres schema, so other services can read the same data without touching the live file. After the first copy it writes only what changed, and a run with nothing new writes nothing; `--dry-run` shows counts per table first. It refuses a database that looks live, and refuses to delete a large share of the mirror (a wrong or damaged source) unless `--allow-delete` is given. Table shapes are one SQL file another project can apply. Needs the optional `mirror` extra. The collector, MCP server and web UI are unchanged.
+
 ## 2026-09-27
 
 **New items now arrive with the full article, not just the feed's summary** (#109, #115, #114, #117) — reg-radar stored only what each feed carried, so regulators whose feeds are headline-only (the MNB's carried nothing at all) produced items with nothing to search, classify or digest. A regulator can now name the part of its article page that holds the text (`detail_selector`), and the collector fetches that page once for each new item, from feeds and from scraped listings that came back empty. Sixteen regulators are set up, each checked against live articles, and eight surveyed ones are skipped for stated reasons (JavaScript-only sites, PDF landing pages, feeds that already carry the full text). A failed fetch never costs the item: it keeps the feed summary, and the failure appears per regulator in the run log, the MCP health tool and the nightly check, which files its own issue for a regulator whose article pages keep failing. Time spent on these fetches is capped per run, so a newly blocked site can't hold the collector lock for long.
