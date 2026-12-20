@@ -49,6 +49,8 @@ For component-level detail beyond this skill, see [`wiki/README.md`](../../wiki/
    ```
    Use the `!override` merge tag specifically — a plain list under `ports:` gets *appended* to the base port mapping by Compose, not replaced, and both would then try to bind and fail. Adjust the port number if 8001 is also taken. Track which port you actually land on — you'll need it in Phase 1 and when telling the operator how to connect their own agent later.
 
+3a. **Choose jurisdictions.** A fresh install collects nothing until a selection exists (`REGRADAR_COLLECT_ALL=true` in `.env` collects the whole registry). Ask which countries and regulators the operator cares about, then have them run `docker compose exec collector reg-radar setup` (`reg-radar modules list` shows the current selection; `reg-radar modules enable eu/*` or `disable <id>` changes it, stored in `config/modules.yaml`). Separately, if they mirror the database to Postgres, `config/mirror.yaml` (copied from `config/mirror.example.yaml`) limits what is mirrored; it is independent of collection and defaults to everything. See the README's "Mirror to Postgres" section.
+
 4. **Confirm data is flowing.** Check the run log:
    ```bash
    docker compose exec mcp python -c "
