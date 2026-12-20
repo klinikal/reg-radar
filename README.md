@@ -56,6 +56,30 @@ navigate the data day to day.
   [wiki](wiki/content/component-mcpserver.md)
 - **Web UI** — browse, search and reclassify at `http://localhost:8080`.
   [wiki](wiki/content/component-webui.md)
+- **Postgres mirror** — `python -m regradar.mirror` copies the database to a Postgres
+  schema so other services can read it. [wiki](wiki/content/cli-mirror.md)
+
+## Mirror to Postgres
+
+reg-radar stores everything in one SQLite file. To let another service read the same
+data, mirror it to Postgres. Mirror a **copy**, never the live file (the collector
+writes it in WAL mode, and reading it from another process can corrupt it):
+
+```bash
+pip install ".[mirror]"                      # the optional Postgres driver
+docker exec <litestream container> litestream restore -o /tmp/copy.db /app/data/reg_radar.db
+docker cp <litestream container>:/tmp/copy.db ./copy.db
+export MIRROR_URL=postgresql://user:password@host:5432/dbname
+python -m regradar.mirror --source ./copy.db --target-url-env MIRROR_URL --dry-run   # counts per table, writes nothing
+python -m regradar.mirror --source ./copy.db --target-url-env MIRROR_URL             # copy (default schema: radar)
+```
+
+The first run copies everything; later runs write only what changed (items by the
+change-stream cursor, the small tables when their content changed), so a run with
+nothing new writes nothing. `--full` ignores the cursor. The URL is read from the
+named environment variable and is never printed. Table shapes are in
+[`regradar/mirror.sql`](regradar/mirror.sql), which another project can apply as its own
+migration. A real database of about 24,000 items is about 47 MB in Postgres.
 
 ## Reference
 

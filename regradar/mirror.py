@@ -1,0 +1,451 @@
+"""`python -m regradar.mirror --source <sqlite path> --target-url-env <ENV NAME>
+[--schema radar] [--dry-run] [--full]`: copy the database to a Postgres schema
+and keep it up to date, so other services can read the same items without
+touching the live SQLite file.
+
+Run it against a COPY of the database, never the live file (the collector
+writes it in WAL mode; reading it from another process or across a bind mount
+can corrupt it). The documented way to get a copy is
+`litestream restore -o <tmp file> <db path>`; this module refuses a source
+that has a non-empty `-wal` file beside it, which is what a live database
+looks like.
+
+How it works:
+- Items follow the change-stream cursor (regradar.changes, the same
+  `<updated_at>|<id>` order mcpserver.queries.get_changes uses:
+  COALESCE(updated_at, fetched_at), then id). Only items after the cursor
+  stored in `<schema>.sync_state` are written. Timestamps are compared as
+  instants, not as strings, because the source holds both the naive
+  ("2026-01-01 10:00:00.000000") and the "+00:00" format.
+- The other tables are small and are replaced whole, in the same transaction,
+  only when their content hash differs from the one stored in sync_state.
+- Config-derived data (taxonomy, jurisdictions, activities, each profile, tag
+  and label vocabularies) goes to `<schema>.config` as JSON with a content
+  hash.
+- A run is one transaction: it either applies fully or not at all.
+- Table shapes live in mirror.sql beside this file; it is applied if tables
+  are missing, and another project can apply the same file.
+- The target URL is read from the named environment variable and is never
+  printed or logged, including in errors.
+
+Needs the optional Postgres driver: `pip install "reg-radar[mirror]"`.
+"""
+import argparse
+import hashlib
+import json
+import logging
+import os
+import re
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from regradar.changes import CursorError, decode_cursor, encode_cursor
+
+logger = logging.getLogger(__name__)
+
+SQL_FILE = Path(__file__).with_name("mirror.sql")
+CURSOR_KEY = "items_cursor"
+_SCHEMA_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+_BATCH = 500
+
+
+class MirrorError(Exception):
+    """A failure whose message is safe to print (never carries the target URL)."""
+
+
+# --- column specs ----------------------------------------------------------
+# kind: t text, i integer, f float, b boolean (SQLite 0/1), ts timestamptz, j json text
+
+_ITEM_COLS = [
+    ("id", "t"), ("regulator_id", "t"), ("source_label", "t"), ("title", "t"), ("url", "t"),
+    ("published_at", "ts"), ("fetched_at", "ts"), ("date_inferred", "b"), ("language", "t"),
+    ("content_snippet", "t"), ("source_type", "t"), ("source_tags", "j"), ("content_tags", "j"),
+    ("labels", "j"), ("raw_content", "t"), ("body_md", "t"), ("extractor", "t"), ("updated_at", "ts"),
+]
+
+# table -> (columns, primary key, extra WHERE). Replaced whole when changed.
+_SMALL_TABLES = {
+    "regulators": ([
+        ("id", "t"), ("name", "t"), ("full_name", "t"), ("jurisdiction", "t"), ("jurisdiction_type", "t"),
+        ("website", "t"), ("mica_competent_authority", "b"), ("enabled", "b"), ("updated_at", "ts"),
+    ], "id", None),
+    "item_labels": ([("item_id", "t"), ("axis", "t"), ("value", "t")], "item_id, axis, value", None),
+    "classifications": ([
+        ("id", "i"), ("item_id", "t"), ("axis", "t"), ("value", "t"), ("by", "t"), ("confidence", "f"),
+        ("taxonomy_version", "i"), ("classifier_id", "t"), ("created_at", "ts"),
+    ], "id", "superseded_at IS NULL"),
+    "item_artefacts": ([
+        ("item_id", "t"), ("path", "t"), ("mime", "t"), ("sha256", "t"), ("bytes", "i"), ("fetched_at", "ts"),
+    ], "item_id", None),
+    "runs": ([
+        ("run_id", "t"), ("started_at", "ts"), ("completed_at", "ts"), ("status", "t"), ("total_fetched", "i"),
+        ("total_new", "i"), ("total_errors", "i"), ("error_detail", "j"), ("db_integrity_ok", "b"),
+        ("detail_fetch_failures", "j"),
+    ], "run_id", None),
+    "source_errors": ([
+        ("id", "i"), ("regulator_id", "t"), ("source_label", "t"), ("consecutive_failures", "i"),
+        ("last_error", "t"), ("last_attempt_at", "ts"), ("consecutive_empty_runs", "i"),
+        ("consecutive_blocked_runs", "i"), ("last_blocked_reason", "t"), ("last_blocked_at", "ts"),
+    ], "id", None),
+}
+
+
+# --- value conversion -------------------------------------------------------
+
+def parse_ts(value) -> datetime | None:
+    """A stored SQLite timestamp as an aware UTC datetime. Naive values are
+    UTC (the collector's convention, see collector.storage.db_now); a
+    "+00:00" suffix and a "T"/"Z" form are accepted. Raises ValueError."""
+    if value is None:
+        return None
+    raw = str(value).strip().replace("T", " ")
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _convert(value, kind: str):
+    if value is None:
+        return None
+    if kind == "ts":
+        return parse_ts(value)
+    if kind == "b":
+        return bool(value)
+    if kind == "i":
+        return int(value)
+    if kind == "f":
+        return float(value)
+    if kind == "j":
+        json.loads(value)  # validate; the text itself is stored unchanged
+        return value
+    return value
+
+
+def _convert_row(table: str, cols: list, row) -> tuple:
+    out = []
+    for (name, kind), value in zip(cols, row):
+        try:
+            out.append(_convert(value, kind))
+        except (ValueError, TypeError):
+            raise MirrorError(f"{table}.{name}: a stored value does not convert to {kind} (first column of the row: {row[0]!r})") from None
+    return tuple(out)
+
+
+def _canonical(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=lambda o: o.isoformat())
+
+
+def _hash(obj) -> str:
+    return hashlib.sha256(_canonical(obj).encode("utf-8")).hexdigest()
+
+
+# --- source (SQLite, read only) -------------------------------------------------
+
+def open_source(path: str) -> sqlite3.Connection:
+    p = Path(path)
+    if not p.is_file():
+        raise MirrorError(f"source database not found: {path}")
+    wal = Path(str(p) + "-wal")
+    if wal.exists() and wal.stat().st_size > 0:
+        raise MirrorError(
+            f"{path} has a non-empty -wal file, so it looks like a live database. Mirror a copy instead, "
+            "for example: litestream restore -o /tmp/reg_radar_copy.db <db path>"
+        )
+    try:
+        conn = sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True)
+        conn.execute("SELECT 1 FROM items LIMIT 1")
+    except sqlite3.Error as e:
+        raise MirrorError(f"cannot read source database as reg-radar: {type(e).__name__}") from None
+    return conn
+
+
+def _effective_stream(src: sqlite3.Connection) -> list[tuple]:
+    """[(instant, id)] for every item, in change-stream order."""
+    out = []
+    for item_id, updated_at, fetched_at in src.execute("SELECT id, updated_at, fetched_at FROM items"):
+        try:
+            ts = parse_ts(updated_at if updated_at is not None else fetched_at)
+        except ValueError:
+            ts = None
+        if ts is None:
+            raise MirrorError(f"items.updated_at/fetched_at: unparseable timestamp for item {item_id!r}")
+        out.append((ts, item_id))
+    out.sort()
+    return out
+
+
+def _read_small(src: sqlite3.Connection, table: str) -> list[tuple]:
+    cols, pk, where = _SMALL_TABLES[table]
+    sql = f"SELECT {', '.join(_q(c) for c, _ in cols)} FROM {table}"
+    if where:
+        sql += f" WHERE {where}"
+    sql += f" ORDER BY {pk}"
+    return [_convert_row(table, cols, r) for r in src.execute(sql)]
+
+
+def _q(ident: str) -> str:
+    return '"' + ident.replace('"', '""') + '"'
+
+
+def build_config(src_path: str, taxonomy_path: str, jurisdictions_path: str, activities_path: str,
+                 profiles_dir: str) -> dict:
+    """key -> JSON-able value, for the `config` table."""
+    from sqlalchemy import create_engine
+
+    from mcpserver.queries import list_labels, list_tags
+    from regradar.profiles import ProfileError, expand_profile, list_shipped_profiles, load_activities, load_profile
+    from regradar.taxonomy import TaxonomyError, build_taxonomy, load_jurisdictions
+
+    try:
+        taxonomy = build_taxonomy(taxonomy_path, jurisdictions_path)
+        activities = load_activities(activities_path, taxonomy)
+        config = {
+            "taxonomy": taxonomy.to_dict(),
+            "jurisdictions": load_jurisdictions(jurisdictions_path),
+            "activities": activities,
+        }
+        for name in list_shipped_profiles(profiles_dir):
+            profile = load_profile(name, taxonomy, activities, profiles_dir=profiles_dir)
+            expanded = expand_profile(profile, taxonomy, activities)
+            config[f"profile:{name}"] = {
+                "profile": profile,
+                "expanded": {
+                    "jurisdiction_ids": sorted(expanded.jurisdiction_ids),
+                    "instrument_ids": sorted(expanded.instrument_ids),
+                    "document_types": sorted(expanded.document_types),
+                    "regulators": sorted(expanded.regulators),
+                    "languages": sorted(expanded.languages),
+                    "include_unclassified": expanded.include_unclassified,
+                },
+            }
+    except (TaxonomyError, ProfileError, OSError) as e:
+        raise MirrorError(f"cannot load config: {e}") from None
+
+    engine = create_engine(f"sqlite:///file:{Path(src_path).as_posix()}?mode=ro&uri=true")
+    queries_logger = logging.getLogger("mcpserver.queries")
+    previous = queries_logger.level
+    queries_logger.setLevel(logging.ERROR)  # list_tags() logs a deprecation warning on every call
+    try:
+        config["vocab:tags"] = list_tags(engine)
+        config["vocab:labels"] = list_labels(engine, taxonomy)
+    finally:
+        queries_logger.setLevel(previous)
+        engine.dispose()
+    return json.loads(_canonical(config))  # plain JSON types, stable key order
+
+
+# --- target (Postgres) ---------------------------------------------------------
+
+def _import_psycopg():
+    try:
+        import psycopg
+    except ImportError:
+        raise MirrorError('the Postgres driver is not installed: pip install "reg-radar[mirror]"') from None
+    return psycopg
+
+
+def connect(url: str, read_only: bool):
+    psycopg = _import_psycopg()
+    try:
+        conn = psycopg.connect(url)
+    except Exception:
+        # The message of a connection error can carry host details; withhold it.
+        raise MirrorError("could not connect to the target database (details withheld)") from None
+    if read_only:
+        conn.read_only = True
+    return conn
+
+
+def _existing_tables(cur, schema: str) -> set[str]:
+    cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = %s", (schema,))
+    return {r[0] for r in cur.fetchall()}
+
+
+def _read_state(cur, schema: str, tables: set[str]) -> dict:
+    if "sync_state" not in tables:
+        return {}
+    cur.execute(f"SELECT key, value FROM {_q(schema)}.sync_state")
+    return dict(cur.fetchall())
+
+
+def _insert_sql(schema: str, table: str, cols: list, upsert_key: str | None = None) -> str:
+    names = ", ".join(_q(c) for c, _ in cols)
+    marks = ", ".join(["%s"] * len(cols))
+    sql = f"INSERT INTO {_q(schema)}.{table} ({names}) VALUES ({marks})"
+    if upsert_key:
+        sets = ", ".join(f"{_q(c)} = EXCLUDED.{_q(c)}" for c, _ in cols if c != upsert_key)
+        sql += f" ON CONFLICT ({_q(upsert_key)}) DO UPDATE SET {sets}"
+    return sql
+
+
+def sync(src: sqlite3.Connection, conn, schema: str, config: dict, *, dry_run: bool, full: bool) -> dict:
+    """Does the work on an open target connection; returns a report
+    {table: {"source": n, "written": n, "deleted": n}, ...}. With dry_run
+    nothing is written: `written` is what would be."""
+    report: dict = {}
+    now = datetime.now(timezone.utc)
+    with conn.cursor() as cur:
+        tables = _existing_tables(cur, schema) if dry_run else set()
+        if not dry_run:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"regradar.mirror:{schema}",))
+            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {_q(schema)}")
+            cur.execute(f"SET LOCAL search_path TO {_q(schema)}")
+            cur.execute(SQL_FILE.read_text(encoding="utf-8"))
+            tables = _existing_tables(cur, schema)
+        state = _read_state(cur, schema, tables)
+
+        # items
+        stream = _effective_stream(src)
+        cursor_raw = None if full else state.get(CURSOR_KEY)
+        floor = None
+        if cursor_raw:
+            try:
+                floor = decode_cursor(cursor_raw)
+            except CursorError:
+                logger.warning("stored cursor is unparseable; doing a full pass")
+        pending = [(ts, i) for ts, i in stream if floor is None or (ts, i) > floor]
+        source_ids = {i for _, i in stream}
+        if "items" in tables:
+            cur.execute(f"SELECT id FROM {_q(schema)}.items")
+            target_ids = {r[0] for r in cur.fetchall()}
+        else:
+            target_ids = set()
+        vanished = sorted(target_ids - source_ids)
+        report["items"] = {"source": len(stream), "written": len(pending), "deleted": len(vanished)}
+        if not dry_run:
+            sql = _insert_sql(schema, "items", _ITEM_COLS, upsert_key="id")
+            names = ", ".join(_q(c) for c, _ in _ITEM_COLS)
+            for start in range(0, len(pending), _BATCH):
+                ids = [i for _, i in pending[start:start + _BATCH]]
+                marks = ", ".join("?" * len(ids))
+                rows = src.execute(f"SELECT {names} FROM items WHERE id IN ({marks})", ids).fetchall()
+                cur.executemany(sql, [_convert_row("items", _ITEM_COLS, r) for r in rows])
+            for start in range(0, len(vanished), _BATCH):
+                cur.execute(f"DELETE FROM {_q(schema)}.items WHERE id = ANY(%s)", (vanished[start:start + _BATCH],))
+        new_state: dict = {}
+        if pending:
+            head_ts, head_id = pending[-1]
+            new_state[CURSOR_KEY] = encode_cursor(head_ts, head_id)
+
+        # small tables, replaced whole when their content hash changed
+        for table, (cols, _pk, _where) in _SMALL_TABLES.items():
+            rows = _read_small(src, table)
+            digest = _hash(rows)
+            same = (not full) and state.get(f"hash:{table}") == digest and table in tables
+            report[table] = {"source": len(rows), "written": 0 if same else len(rows), "deleted": 0}
+            if same or dry_run:
+                continue
+            cur.execute(f"DELETE FROM {_q(schema)}.{table}")
+            cur.executemany(_insert_sql(schema, table, cols), rows)
+            new_state[f"hash:{table}"] = digest
+
+        # config rows
+        stored: dict = {}
+        if "config" in tables:
+            cur.execute(f"SELECT key, content_hash FROM {_q(schema)}.config")
+            stored = dict(cur.fetchall())
+        changed = {k: v for k, v in config.items() if full or stored.get(k) != _hash(v)}
+        gone = [k for k in stored if k not in config]
+        report["config"] = {"source": len(config), "written": len(changed), "deleted": len(gone)}
+        if not dry_run:
+            for key, value in changed.items():
+                cur.execute(
+                    f"INSERT INTO {_q(schema)}.config (key, value, content_hash, updated_at) "
+                    "VALUES (%s, %s, %s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, "
+                    "content_hash = EXCLUDED.content_hash, updated_at = EXCLUDED.updated_at",
+                    (key, _canonical(value), _hash(value), now),
+                )
+            if gone:
+                cur.execute(f"DELETE FROM {_q(schema)}.config WHERE key = ANY(%s)", (gone,))
+
+        wrote = any(v["written"] or v["deleted"] for v in report.values())
+        if not dry_run:
+            new_state["last_checked_at"] = now.isoformat()
+            if wrote:
+                new_state["last_synced_at"] = now.isoformat()
+            for key, value in new_state.items():
+                cur.execute(
+                    f"INSERT INTO {_q(schema)}.sync_state (key, value, updated_at) VALUES (%s, %s, %s) "
+                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+                    (key, value, now),
+                )
+    if dry_run:
+        conn.rollback()
+    else:
+        conn.commit()
+    return report
+
+
+# --- command line ------------------------------------------------------------------
+
+def _format_report(report: dict, dry_run: bool) -> str:
+    verb = "would write" if dry_run else "wrote"
+    lines = [f"{'table':<16}{'source':>8}  {verb:<12}{'deleted':>8}"]
+    for table, r in report.items():
+        lines.append(f"{table:<16}{r['source']:>8}  {r['written']:<12}{r['deleted']:>8}")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="python -m regradar.mirror",
+        description="Mirror a COPY of the reg-radar database to a Postgres schema (never the live file).",
+    )
+    p.add_argument("--source", required=True, help="Path to a copy of the SQLite database")
+    p.add_argument("--target-url-env", required=True,
+                   help="Name of the environment variable holding the Postgres URL (the URL is never printed)")
+    p.add_argument("--schema", default="radar", help="Target schema (default: radar)")
+    p.add_argument("--dry-run", action="store_true", help="Print what would be written per table; write nothing")
+    p.add_argument("--full", action="store_true", help="Ignore the stored cursor and hashes; rewrite everything")
+    p.add_argument("--taxonomy-path", default=os.getenv("TAXONOMY_PATH", "config/taxonomy.yaml"))
+    p.add_argument("--jurisdictions-path", default=os.getenv("JURISDICTIONS_PATH", "config/jurisdictions.yaml"))
+    p.add_argument("--activities-path", default=os.getenv("ACTIVITIES_PATH", "config/activities.yaml"))
+    p.add_argument("--profiles-dir", default=os.getenv("PROFILES_DIR", "config/profiles"))
+    return p
+
+
+def run(args: argparse.Namespace) -> dict:
+    if not _SCHEMA_RE.match(args.schema):
+        raise MirrorError("--schema must be lower-case letters, digits and underscores, starting with a letter or _")
+    url = os.environ.get(args.target_url_env)
+    if not url:
+        raise MirrorError(f"environment variable {args.target_url_env} is not set")
+    src = open_source(args.source)
+    try:
+        config = build_config(args.source, args.taxonomy_path, args.jurisdictions_path,
+                              args.activities_path, args.profiles_dir)
+        conn = connect(url, read_only=args.dry_run)
+        try:
+            try:
+                return sync(src, conn, args.schema, config, dry_run=args.dry_run, full=args.full)
+            except MirrorError:
+                raise
+            except Exception as e:
+                # Class and SQLSTATE only: driver messages can echo row data or connection details.
+                state = getattr(e, "sqlstate", None)
+                raise MirrorError(f"target write failed: {type(e).__name__}" + (f" (SQLSTATE {state})" if state else "")) from None
+        finally:
+            conn.close()
+    finally:
+        src.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    args = build_parser().parse_args(argv)
+    try:
+        report = run(args)
+    except MirrorError as e:
+        print(f"mirror: {e}", file=sys.stderr)
+        return 1
+    print(_format_report(report, args.dry_run))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

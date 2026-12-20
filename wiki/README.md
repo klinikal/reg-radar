@@ -41,6 +41,7 @@ names exactly which files it was written from.
 - [reg-radar digest](content/cli-digest.md) — `regradar/digest.py`
 - [reg-radar classify](content/cli-classify.md) — `regradar/classify.py`
 - [reg-radar import-dataset](content/cli-dataset.md) — `regradar/dataset.py`
+- [python -m regradar.mirror](content/cli-mirror.md) — `regradar/mirror.py`, Postgres mirror
 - [reg-radar setup / modules](content/cli-modules.md) — `regradar/modules.py`
 
 ## Config
