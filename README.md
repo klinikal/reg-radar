@@ -76,7 +76,10 @@ python -m regradar.mirror --source ./copy.db --target-url-env MIRROR_URL        
 
 The first run copies everything; later runs write only what changed (items by the
 change-stream cursor, the small tables when their content changed), so a run with
-nothing new writes nothing. `--full` ignores the cursor. The URL is read from the
+nothing new writes nothing. `--full` ignores the cursor. reg-radar never deletes items, so
+a run that would delete more than 25 items and more than 1% of the mirror's items (or one
+whose source has no items, or would empty `regulators` or `runs`) is refused with nothing
+written, because the wrong or a damaged file was probably given; `--allow-delete` overrides. The URL is read from the
 named environment variable and is never printed. Table shapes are in
 [`regradar/mirror.sql`](regradar/mirror.sql), which another project can apply as its own
 migration. A real database of about 24,000 items is about 47 MB in Postgres.

@@ -4,7 +4,7 @@ All notable changes to reg-radar are documented here, grouped by day. Entries ar
 
 ## 2026-12-20
 
-**The database can be mirrored to Postgres** (#225) — `python -m regradar.mirror --source <copy> --target-url-env <VAR>` copies items, labels, live classifications, artefact metadata, runs, source errors and the config-derived data (taxonomy, profiles, vocabularies) to a Postgres schema, so other services can read the same data without touching the live file. After the first copy it writes only what changed, and a run with nothing new writes nothing; `--dry-run` shows counts per table first. It refuses a database that looks live. Table shapes are one SQL file another project can apply. Needs the optional `mirror` extra. The collector, MCP server and web UI are unchanged.
+**The database can be mirrored to Postgres** (#225) — `python -m regradar.mirror --source <copy> --target-url-env <VAR>` copies items, labels, live classifications, artefact metadata, runs, source errors and the config-derived data (taxonomy, profiles, vocabularies) to a Postgres schema, so other services can read the same data without touching the live file. After the first copy it writes only what changed, and a run with nothing new writes nothing; `--dry-run` shows counts per table first. It refuses a database that looks live, and refuses to delete a large share of the mirror (a wrong or damaged source) unless `--allow-delete` is given. Table shapes are one SQL file another project can apply. Needs the optional `mirror` extra. The collector, MCP server and web UI are unchanged.
 
 ## 2026-09-27
 

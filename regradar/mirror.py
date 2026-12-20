@@ -283,9 +283,25 @@ def _insert_sql(schema: str, table: str, cols: list, upsert_key: str | None = No
     return sql
 
 
-def sync(src: sqlite3.Connection, conn, schema: str, config: dict, *, dry_run: bool, full: bool) -> dict:
+def _guard_problems(report: dict, target_counts: dict) -> list[str]:
+    """Deletions that look like a wrong or damaged source rather than a real
+    removal (reg-radar never deletes items)."""
+    problems = []
+    items = report["items"]
+    if items["source"] == 0:
+        problems.append("the source has 0 items")
+    elif items["deleted"] > 25 and items["deleted"] > 0.01 * target_counts.get("items", 0):
+        problems.append(f"{items['deleted']} of the target's {target_counts['items']} items are not in the source")
+    for table in ("regulators", "runs"):
+        if report[table]["source"] == 0 and target_counts.get(table, 0) > 0:
+            problems.append(f"{table} would go from {target_counts[table]} rows to 0")
+    return problems
+
+
+def sync(src: sqlite3.Connection, conn, schema: str, config: dict, *, dry_run: bool, full: bool,
+         allow_delete: bool = False) -> tuple[dict, list[str]]:
     """Does the work on an open target connection; returns a report
-    {table: {"source": n, "written": n, "deleted": n}, ...}. With dry_run
+    ({table: {"source": n, "written": n, "deleted": n}, ...}, guard problems). With dry_run
     nothing is written: `written` is what would be."""
     report: dict = {}
     now = datetime.now(timezone.utc)
@@ -317,6 +333,25 @@ def sync(src: sqlite3.Connection, conn, schema: str, config: dict, *, dry_run: b
             target_ids = set()
         vanished = sorted(target_ids - source_ids)
         report["items"] = {"source": len(stream), "written": len(pending), "deleted": len(vanished)}
+        new_state: dict = {}
+        if pending:
+            head_ts, head_id = pending[-1]
+            new_state[CURSOR_KEY] = encode_cursor(head_ts, head_id)
+
+        # small tables, replaced whole when their content hash changed
+        small = {}
+        target_counts = {"items": len(target_ids)}
+        for table in ("regulators", "runs"):
+            if table in tables:
+                cur.execute(f"SELECT count(*) FROM {_q(schema)}.{table}")
+                target_counts[table] = cur.fetchone()[0]
+        for table in _SMALL_TABLES:
+            small[table] = _read_small(src, table)
+            report[table] = {"source": len(small[table])}
+        problems = _guard_problems(report, target_counts)
+        if problems and not dry_run and not allow_delete:
+            raise MirrorError("refusing to delete: " + "; ".join(problems) + ". Nothing was written. "
+                              "Check --source is the right, undamaged copy; pass --allow-delete to override.")
         if not dry_run:
             sql = _insert_sql(schema, "items", _ITEM_COLS, upsert_key="id")
             names = ", ".join(_q(c) for c, _ in _ITEM_COLS)
@@ -327,14 +362,8 @@ def sync(src: sqlite3.Connection, conn, schema: str, config: dict, *, dry_run: b
                 cur.executemany(sql, [_convert_row("items", _ITEM_COLS, r) for r in rows])
             for start in range(0, len(vanished), _BATCH):
                 cur.execute(f"DELETE FROM {_q(schema)}.items WHERE id = ANY(%s)", (vanished[start:start + _BATCH],))
-        new_state: dict = {}
-        if pending:
-            head_ts, head_id = pending[-1]
-            new_state[CURSOR_KEY] = encode_cursor(head_ts, head_id)
-
-        # small tables, replaced whole when their content hash changed
         for table, (cols, _pk, _where) in _SMALL_TABLES.items():
-            rows = _read_small(src, table)
+            rows = small[table]
             digest = _hash(rows)
             same = (not full) and state.get(f"hash:{table}") == digest and table in tables
             report[table] = {"source": len(rows), "written": 0 if same else len(rows), "deleted": 0}
@@ -378,16 +407,19 @@ def sync(src: sqlite3.Connection, conn, schema: str, config: dict, *, dry_run: b
         conn.rollback()
     else:
         conn.commit()
-    return report
+    return report, problems
 
 
 # --- command line ------------------------------------------------------------------
 
-def _format_report(report: dict, dry_run: bool) -> str:
+def _format_report(report: dict, dry_run: bool, problems: list | None = None) -> str:
     verb = "would write" if dry_run else "wrote"
     lines = [f"{'table':<16}{'source':>8}  {verb:<12}{'deleted':>8}"]
     for table, r in report.items():
         lines.append(f"{table:<16}{r['source']:>8}  {r['written']:<12}{r['deleted']:>8}")
+    if problems:
+        lines.append("the live run would refuse to delete: " + "; ".join(problems)
+                     + ". Pass --allow-delete to override.")
     return "\n".join(lines)
 
 
@@ -402,6 +434,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--schema", default="radar", help="Target schema (default: radar)")
     p.add_argument("--dry-run", action="store_true", help="Print what would be written per table; write nothing")
     p.add_argument("--full", action="store_true", help="Ignore the stored cursor and hashes; rewrite everything")
+    p.add_argument("--allow-delete", action="store_true",
+                   help="Allow deleting a large share of the target's items (or emptying regulators/runs)")
     p.add_argument("--taxonomy-path", default=os.getenv("TAXONOMY_PATH", "config/taxonomy.yaml"))
     p.add_argument("--jurisdictions-path", default=os.getenv("JURISDICTIONS_PATH", "config/jurisdictions.yaml"))
     p.add_argument("--activities-path", default=os.getenv("ACTIVITIES_PATH", "config/activities.yaml"))
@@ -409,7 +443,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def run(args: argparse.Namespace) -> dict:
+def run(args: argparse.Namespace) -> tuple[dict, list[str]]:
     if not _SCHEMA_RE.match(args.schema):
         raise MirrorError("--schema must be lower-case letters, digits and underscores, starting with a letter or _")
     url = os.environ.get(args.target_url_env)
@@ -422,7 +456,8 @@ def run(args: argparse.Namespace) -> dict:
         conn = connect(url, read_only=args.dry_run)
         try:
             try:
-                return sync(src, conn, args.schema, config, dry_run=args.dry_run, full=args.full)
+                return sync(src, conn, args.schema, config, dry_run=args.dry_run, full=args.full,
+                            allow_delete=args.allow_delete)
             except MirrorError:
                 raise
             except Exception as e:
@@ -439,11 +474,11 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s")
     args = build_parser().parse_args(argv)
     try:
-        report = run(args)
+        report, problems = run(args)
     except MirrorError as e:
         print(f"mirror: {e}", file=sys.stderr)
         return 1
-    print(_format_report(report, args.dry_run))
+    print(_format_report(report, args.dry_run, problems))
     return 0
 
 

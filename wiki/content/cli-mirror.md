@@ -35,11 +35,18 @@ Timestamps are `timestamptz`, JSON text columns are `json`, 0/1 flags are
 `boolean`. A stored timestamp that does not parse stops the run with the
 table, column and row id.
 
+Deletion guard: reg-radar never deletes items, so a run is refused (non-zero
+exit, nothing written, the transaction rolls back) when the source has 0
+items, when more than 25 items and more than 1% of the target's items are
+missing from the source, or when `regulators` or `runs` would go from
+non-empty to empty. `--allow-delete` overrides. `--dry-run` prints the same
+condition and says the live run would refuse.
+
 ## Inputs
 
 `--source` (a COPY of the database), `--target-url-env` (the name of the
 environment variable holding the Postgres URL), `--schema` (default `radar`),
-`--dry-run`, `--full`, and the config paths `--taxonomy-path`,
+`--dry-run`, `--full`, `--allow-delete`, and the config paths `--taxonomy-path`,
 `--jurisdictions-path`, `--activities-path`, `--profiles-dir` (same defaults
 as `reg-radar export`). Needs `pip install "reg-radar[mirror]"`.
 

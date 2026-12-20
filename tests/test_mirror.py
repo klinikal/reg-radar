@@ -121,7 +121,7 @@ def _report(source, schema, *, dry_run=False, full=False):
     args = mirror.build_parser().parse_args(
         ["--source", str(source), "--target-url-env", URL_ENV, "--schema", schema]
         + (["--dry-run"] if dry_run else []) + (["--full"] if full else []))
-    return mirror.run(args)
+    return mirror.run(args)[0]
 
 
 def _counts(url, schema):
@@ -287,6 +287,74 @@ def test_sql_file_applies_twice_without_error(pg):
         c.execute(f'SET search_path TO "{schema}"')
         c.execute(sql)
         c.execute(sql)
+
+
+def _bulk_items(source, n):
+    c = sqlite3.connect(source)
+    for i in range(n):
+        c.execute("INSERT INTO items (id, regulator_id, title, fetched_at, updated_at, source_tags, content_tags) "
+                  "VALUES (?, 'r1', 't', '2026-02-04 00:00:00.000000', '2026-02-04 00:00:00.000000', '[]', '[]')",
+                  (f"bulk{i:03d}",))
+    c.commit()
+    c.close()
+
+
+def test_small_removal_goes_through_without_the_flag(pg, source):
+    url, schema = pg
+    _bulk_items(source, 197)  # 200 items
+    assert _run(source, schema) == 0
+    c = sqlite3.connect(source)
+    c.execute("DELETE FROM items WHERE id = 'bulk000'")
+    c.commit()
+    c.close()
+    assert _run(source, schema) == 0
+    assert _counts(url, schema)["items"] == 199
+
+
+def test_large_deletion_is_refused_and_writes_nothing(pg, source, capsys):
+    url, schema = pg
+    _bulk_items(source, 97)  # 100 items
+    assert _run(source, schema) == 0
+    cursor = dict(_query(url, f'SELECT key, value FROM "{schema}".sync_state'))
+    c = sqlite3.connect(source)
+    c.execute("DELETE FROM items WHERE id LIKE 'bulk0%' AND id < 'bulk070'")  # 70 gone, 70 > 25 and > 1%
+    c.execute("UPDATE items SET body_md = 'changed', updated_at = '2026-03-01 00:00:00.000000' WHERE id = 'a'")
+    c.commit()
+    c.close()
+    capsys.readouterr()
+    assert _run(source, schema) == 1
+    err = capsys.readouterr().err
+    assert "refusing to delete" in err and "70 of the target's 100 items" in err and "--allow-delete" in err
+    assert _counts(url, schema)["items"] == 100
+    assert _query(url, f'SELECT body_md FROM "{schema}".items WHERE id = \'a\'')[0][0] == "body a"
+    assert dict(_query(url, f'SELECT key, value FROM "{schema}".sync_state')) == cursor
+    # dry run reports the condition without failing
+    assert _run(source, schema, "--dry-run") == 0
+    assert "would refuse to delete" in capsys.readouterr().out
+    # the flag allows it
+    assert _run(source, schema, "--allow-delete") == 0
+    assert _counts(url, schema)["items"] == 30
+
+
+def test_empty_source_and_emptied_small_table_are_refused(pg, source, capsys):
+    url, schema = pg
+    assert _run(source, schema) == 0
+    c = sqlite3.connect(source)
+    c.execute("DELETE FROM runs")
+    c.commit()
+    c.close()
+    assert _run(source, schema) == 1
+    assert "runs would go from 1 rows to 0" in capsys.readouterr().err
+    assert _counts(url, schema)["runs"] == 1
+    assert _run(source, schema, "--allow-delete") == 0
+    assert _counts(url, schema)["runs"] == 0
+    c = sqlite3.connect(source)
+    c.execute("DELETE FROM items")
+    c.commit()
+    c.close()
+    assert _run(source, schema) == 1
+    assert "the source has 0 items" in capsys.readouterr().err
+    assert _counts(url, schema)["items"] == 3
 
 
 # --- field-for-field comparison, shared by the small and the real-database tests ------
