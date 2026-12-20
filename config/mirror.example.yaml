@@ -1,0 +1,10 @@
+# Scope of `python -m regradar.mirror`. Copy to config/mirror.yaml (or pass
+# --config <path>). No file and no flags mirrors everything.
+#
+# In scope means the whole regulator: its items, labels, classifications and
+# artefact rows. The `regulators` table is always mirrored in full, with a
+# `mirrored` flag. Switching a regulator on later backfills it; switching one
+# off deletes its items from the mirror and needs --allow-delete.
+jurisdictions: [gb, eu, se]   # regulators.jurisdiction values; empty or absent = all
+regulators: []                # extra regulator ids to include, whatever their jurisdiction
+exclude_regulators: []        # ids to leave out even if their jurisdiction is enabled

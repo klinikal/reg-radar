@@ -7,7 +7,8 @@
 -- point the search path at it, then run this file, for example
 --   CREATE SCHEMA IF NOT EXISTS radar;
 --   SET search_path TO radar;
--- Every statement is idempotent (IF NOT EXISTS).
+-- Every statement is idempotent (IF NOT EXISTS), including the ALTER that adds
+-- columns introduced after the first release.
 --
 -- Types: stored SQLite timestamps become timestamptz (naive values are UTC,
 -- as the collector writes them); the JSON text columns become json; SQLite
@@ -24,8 +25,11 @@ CREATE TABLE IF NOT EXISTS regulators (
     website                  text,
     mica_competent_authority boolean,
     enabled                  boolean,
-    updated_at               timestamptz
+    updated_at               timestamptz,
+    mirrored                 boolean   -- false = regulator known but its items are not mirrored (out of scope)
 );
+-- Upgrade a target created before `mirrored` existed.
+ALTER TABLE regulators ADD COLUMN IF NOT EXISTS mirrored boolean;
 
 CREATE TABLE IF NOT EXISTS items (
     id              text PRIMARY KEY,

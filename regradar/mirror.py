@@ -70,6 +70,7 @@ _SMALL_TABLES = {
     "regulators": ([
         ("id", "t"), ("name", "t"), ("full_name", "t"), ("jurisdiction", "t"), ("jurisdiction_type", "t"),
         ("website", "t"), ("mica_competent_authority", "b"), ("enabled", "b"), ("updated_at", "ts"),
+        ("mirrored", "b"),
     ], "id", None),
     "item_labels": ([("item_id", "t"), ("axis", "t"), ("value", "t")], "item_id, axis, value", None),
     "classifications": ([
@@ -164,28 +165,87 @@ def open_source(path: str) -> sqlite3.Connection:
     return conn
 
 
+def load_scope_file(path: str, required: bool) -> dict:
+    """config/mirror.yaml: jurisdictions, regulators, exclude_regulators (all
+    optional lists of strings)."""
+    import yaml
+
+    p = Path(path)
+    if not p.is_file():
+        if required:
+            raise MirrorError(f"mirror config not found: {path}")
+        return {}
+    try:
+        data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError:
+        raise MirrorError(f"{path}: not valid YAML") from None
+    if not isinstance(data, dict):
+        raise MirrorError(f"{path}: must be a mapping")
+    for key in ("jurisdictions", "regulators", "exclude_regulators"):
+        v = data.get(key)
+        if v is not None and not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
+            raise MirrorError(f"{path}: {key} must be a list of strings")
+    return data
+
+
+def resolve_scope(src: sqlite3.Connection, file_data: dict, jurisdictions=None, regulators=None, exclude=None) -> dict:
+    """Which regulators are mirrored. Flags (when given) replace the file's
+    list of the same kind. No jurisdictions = all of them."""
+    known = {r[0]: (r[1] or "").lower() for r in src.execute("SELECT id, jurisdiction FROM regulators")}
+    juris = [j.lower() for j in (jurisdictions if jurisdictions else file_data.get("jurisdictions") or [])]
+    regs = list(regulators if regulators else file_data.get("regulators") or [])
+    excl = list(exclude if exclude else file_data.get("exclude_regulators") or [])
+    known_j = sorted(set(known.values()) - {""})
+    for kind, values, valid in (("jurisdiction", juris, known_j), ("regulator", regs, sorted(known)),
+                                ("excluded regulator", excl, sorted(known))):
+        bad = sorted(set(values) - set(valid))
+        if bad:
+            raise MirrorError(f"unknown {kind}: {', '.join(bad)}. Known {kind.split()[-1]}s: {', '.join(valid)}")
+    selected = {i for i, j in known.items() if not juris or j in juris} | set(regs)
+    in_scope = selected - set(excl)
+    return {"in_scope": in_scope, "all": set(known), "unrestricted": in_scope == set(known),
+            "settings": {"jurisdictions": sorted(set(juris)), "regulators": sorted(set(regs)),
+                         "exclude_regulators": sorted(set(excl))}}
+
+
 def _effective_stream(src: sqlite3.Connection) -> list[tuple]:
-    """[(instant, id)] for every item, in change-stream order."""
+    """[(instant, id, regulator_id)] for every item, in change-stream order."""
     out = []
-    for item_id, updated_at, fetched_at in src.execute("SELECT id, updated_at, fetched_at FROM items"):
+    for item_id, updated_at, fetched_at, reg in src.execute("SELECT id, updated_at, fetched_at, regulator_id FROM items"):
         try:
             ts = parse_ts(updated_at if updated_at is not None else fetched_at)
         except ValueError:
             ts = None
         if ts is None:
             raise MirrorError(f"items.updated_at/fetched_at: unparseable timestamp for item {item_id!r}")
-        out.append((ts, item_id))
+        out.append((ts, item_id, reg))
     out.sort()
     return out
 
 
-def _read_small(src: sqlite3.Connection, table: str) -> list[tuple]:
+_SCOPED_BY_ITEM = {"item_labels", "classifications", "item_artefacts"}
+
+
+def _read_small(src: sqlite3.Connection, table: str, in_scope: set) -> list[tuple]:
+    """Rows of a small table. regulators always in full (plus the computed
+    `mirrored` flag); the three item-dependent tables only for in-scope
+    regulators' items; runs and source_errors in full."""
     cols, pk, where = _SMALL_TABLES[table]
-    sql = f"SELECT {', '.join(_q(c) for c, _ in cols)} FROM {table}"
-    if where:
-        sql += f" WHERE {where}"
+    stored = [(c, k) for c, k in cols if c != "mirrored"]
+    sql = f"SELECT {', '.join(_q(c) for c, _ in stored)} FROM {table}"
+    conds = [where] if where else []
+    params: list = []
+    if table in _SCOPED_BY_ITEM and in_scope is not None:
+        marks = ", ".join("?" * len(in_scope)) or "NULL"
+        conds.append(f"item_id IN (SELECT id FROM items WHERE regulator_id IN ({marks}))")
+        params = sorted(in_scope)
+    if conds:
+        sql += " WHERE " + " AND ".join(conds)
     sql += f" ORDER BY {pk}"
-    return [_convert_row(table, cols, r) for r in src.execute(sql)]
+    rows = [_convert_row(table, stored, r) for r in src.execute(sql, params)]
+    if table == "regulators":
+        rows = [r + (in_scope is None or r[0] in in_scope,) for r in rows]
+    return rows
 
 
 def _q(ident: str) -> str:
@@ -298,13 +358,15 @@ def _guard_problems(report: dict, target_counts: dict) -> list[str]:
     return problems
 
 
-def sync(src: sqlite3.Connection, conn, schema: str, config: dict, *, dry_run: bool, full: bool,
-         allow_delete: bool = False) -> tuple[dict, list[str]]:
-    """Does the work on an open target connection; returns a report
-    ({table: {"source": n, "written": n, "deleted": n}, ...}, guard problems). With dry_run
-    nothing is written: `written` is what would be."""
+def sync(src: sqlite3.Connection, conn, schema: str, config: dict, scope: dict, *, dry_run: bool, full: bool,
+         allow_delete: bool = False) -> tuple[dict, list[str], dict]:
+    """Does the work on an open target connection; returns (report, guard
+    problems, detail). report is {table: {"source": n, "written": n, "deleted": n}};
+    detail has the scope used and, per regulator, items to add and remove.
+    With dry_run nothing is written: `written` is what would be."""
     report: dict = {}
     now = datetime.now(timezone.utc)
+    in_scope = scope["in_scope"]
     with conn.cursor() as cur:
         tables = _existing_tables(cur, schema) if dry_run else set()
         if not dry_run:
@@ -315,8 +377,8 @@ def sync(src: sqlite3.Connection, conn, schema: str, config: dict, *, dry_run: b
             tables = _existing_tables(cur, schema)
         state = _read_state(cur, schema, tables)
 
-        # items
-        stream = _effective_stream(src)
+        # items (in-scope regulators only)
+        stream = [t for t in _effective_stream(src) if scope["unrestricted"] or t[2] in in_scope]
         cursor_raw = None if full else state.get(CURSOR_KEY)
         floor = None
         if cursor_raw:
@@ -324,19 +386,40 @@ def sync(src: sqlite3.Connection, conn, schema: str, config: dict, *, dry_run: b
                 floor = decode_cursor(cursor_raw)
             except CursorError:
                 logger.warning("stored cursor is unparseable; doing a full pass")
-        pending = [(ts, i) for ts, i in stream if floor is None or (ts, i) > floor]
-        source_ids = {i for _, i in stream}
+        source_ids = {i for _, i, _ in stream}
+        target_reg: dict = {}
         if "items" in tables:
-            cur.execute(f"SELECT id FROM {_q(schema)}.items")
-            target_ids = {r[0] for r in cur.fetchall()}
+            cur.execute(f"SELECT id, regulator_id FROM {_q(schema)}.items")
+            target_reg = dict(cur.fetchall())
+        target_ids = set(target_reg)
+        # The scope applied by the previous run (or, for a mirror made before
+        # scopes existed, whatever regulators the target holds items for).
+        if "scope" in state:
+            previous = set(json.loads(state["scope"]))
         else:
-            target_ids = set()
+            previous = set(target_reg.values())
+        newly_on = in_scope - previous
+        newly_off = previous - in_scope
+        pending = [(ts, i) for ts, i, reg in stream
+                   if floor is None or (ts, i) > floor or reg in newly_on]
+        reg_of = {i: reg for _, i, reg in stream}
         vanished = sorted(target_ids - source_ids)
+        dropped = [i for i in vanished if not scope["unrestricted"] and target_reg[i] not in in_scope]
+        other_vanished = len(vanished) - len(dropped)
+        by_reg: dict = {}
+        for i in (i for _, i in pending):
+            by_reg.setdefault(reg_of[i], {"add": 0, "remove": 0})["add"] += 1
+        for i in vanished:
+            by_reg.setdefault(target_reg[i], {"add": 0, "remove": 0})["remove"] += 1
         report["items"] = {"source": len(stream), "written": len(pending), "deleted": len(vanished)}
         new_state: dict = {}
         if pending:
-            head_ts, head_id = pending[-1]
-            new_state[CURSOR_KEY] = encode_cursor(head_ts, head_id)
+            head_ts, head_id = max((ts, i) for ts, i in pending)
+            if floor is None or (head_ts, head_id) > floor:
+                new_state[CURSOR_KEY] = encode_cursor(head_ts, head_id)
+        scope_json = _canonical(sorted(in_scope))
+        if state.get("scope") != scope_json:
+            new_state["scope"] = scope_json
 
         # small tables, replaced whole when their content hash changed
         small = {}
@@ -346,9 +429,13 @@ def sync(src: sqlite3.Connection, conn, schema: str, config: dict, *, dry_run: b
                 cur.execute(f"SELECT count(*) FROM {_q(schema)}.{table}")
                 target_counts[table] = cur.fetchone()[0]
         for table in _SMALL_TABLES:
-            small[table] = _read_small(src, table)
+            small[table] = _read_small(src, table, None if scope["unrestricted"] else in_scope)
             report[table] = {"source": len(small[table])}
-        problems = _guard_problems(report, target_counts)
+        problems = _guard_problems({**report, "items": {**report["items"], "deleted": other_vanished}}, target_counts)
+        if dropped:
+            names = sorted({target_reg[i] for i in dropped})
+            problems.append("the mirror scope changed: switching off " + ", ".join(
+                f"{n} ({by_reg[n]['remove']} items)" for n in names))
         if problems and not dry_run and not allow_delete:
             raise MirrorError("refusing to delete: " + "; ".join(problems) + ". Nothing was written. "
                               "Check --source is the right, undamaged copy; pass --allow-delete to override.")
@@ -407,16 +494,25 @@ def sync(src: sqlite3.Connection, conn, schema: str, config: dict, *, dry_run: b
         conn.rollback()
     else:
         conn.commit()
-    return report, problems
+    detail = {"scope": scope["settings"], "regulators_in_scope": len(in_scope),
+              "newly_enabled": sorted(newly_on), "newly_disabled": sorted(newly_off), "by_regulator": by_reg}
+    return report, problems, detail
 
 
 # --- command line ------------------------------------------------------------------
 
-def _format_report(report: dict, dry_run: bool, problems: list | None = None) -> str:
+def _format_report(report: dict, dry_run: bool, problems: list | None = None, detail: dict | None = None) -> str:
     verb = "would write" if dry_run else "wrote"
     lines = [f"{'table':<16}{'source':>8}  {verb:<12}{'deleted':>8}"]
     for table, r in report.items():
         lines.append(f"{table:<16}{r['source']:>8}  {r['written']:<12}{r['deleted']:>8}")
+    if detail:
+        sc = detail["scope"]
+        lines.append(f"scope: jurisdictions={sc['jurisdictions'] or 'all'} regulators={sc['regulators']} "
+                     f"exclude={sc['exclude_regulators']} ({detail['regulators_in_scope']} regulators mirrored)")
+        if dry_run or detail["newly_enabled"] or detail["newly_disabled"]:
+            for reg, n in sorted(detail["by_regulator"].items()):
+                lines.append(f"  {reg:<28}add {n['add']:>6}  remove {n['remove']:>6}")
     if problems:
         lines.append("the live run would refuse to delete: " + "; ".join(problems)
                      + ". Pass --allow-delete to override.")
@@ -436,6 +532,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--full", action="store_true", help="Ignore the stored cursor and hashes; rewrite everything")
     p.add_argument("--allow-delete", action="store_true",
                    help="Allow deleting a large share of the target's items (or emptying regulators/runs)")
+    p.add_argument("--config", help="Mirror scope file (default: config/mirror.yaml if it exists)")
+    p.add_argument("--jurisdiction", action="append", default=[],
+                   help="Mirror only regulators in this jurisdiction (repeatable; replaces the file's list)")
+    p.add_argument("--regulator", action="append", default=[],
+                   help="Also mirror this regulator id, whatever its jurisdiction (repeatable; replaces the file's list)")
+    p.add_argument("--exclude-regulator", action="append", default=[],
+                   help="Leave this regulator out (repeatable; replaces the file's list)")
     p.add_argument("--taxonomy-path", default=os.getenv("TAXONOMY_PATH", "config/taxonomy.yaml"))
     p.add_argument("--jurisdictions-path", default=os.getenv("JURISDICTIONS_PATH", "config/jurisdictions.yaml"))
     p.add_argument("--activities-path", default=os.getenv("ACTIVITIES_PATH", "config/activities.yaml"))
@@ -443,7 +546,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def run(args: argparse.Namespace) -> tuple[dict, list[str]]:
+def run(args: argparse.Namespace) -> tuple[dict, list[str], dict]:
     if not _SCHEMA_RE.match(args.schema):
         raise MirrorError("--schema must be lower-case letters, digits and underscores, starting with a letter or _")
     url = os.environ.get(args.target_url_env)
@@ -451,12 +554,16 @@ def run(args: argparse.Namespace) -> tuple[dict, list[str]]:
         raise MirrorError(f"environment variable {args.target_url_env} is not set")
     src = open_source(args.source)
     try:
+        file_data = load_scope_file(args.config or "config/mirror.yaml", required=bool(args.config))
+        scope = resolve_scope(src, file_data, args.jurisdiction, args.regulator, args.exclude_regulator)
         config = build_config(args.source, args.taxonomy_path, args.jurisdictions_path,
                               args.activities_path, args.profiles_dir)
+        config["scope"] = {**scope["settings"], "mirrored_regulators": sorted(scope["in_scope"]),
+                           "all_regulators": len(scope["all"])}
         conn = connect(url, read_only=args.dry_run)
         try:
             try:
-                return sync(src, conn, args.schema, config, dry_run=args.dry_run, full=args.full,
+                return sync(src, conn, args.schema, config, scope, dry_run=args.dry_run, full=args.full,
                             allow_delete=args.allow_delete)
             except MirrorError:
                 raise
@@ -474,11 +581,11 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s")
     args = build_parser().parse_args(argv)
     try:
-        report, problems = run(args)
+        report, problems, detail = run(args)
     except MirrorError as e:
         print(f"mirror: {e}", file=sys.stderr)
         return 1
-    print(_format_report(report, args.dry_run, problems))
+    print(_format_report(report, args.dry_run, problems, detail))
     return 0
 
 

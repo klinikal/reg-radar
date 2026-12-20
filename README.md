@@ -82,7 +82,17 @@ whose source has no items, or would empty `regulators` or `runs`) is refused wit
 written, because the wrong or a damaged file was probably given; `--allow-delete` overrides. The URL is read from the
 named environment variable and is never printed. Table shapes are in
 [`regradar/mirror.sql`](regradar/mirror.sql), which another project can apply as its own
-migration. A real database of about 24,000 items is about 47 MB in Postgres.
+migration.
+
+By default every regulator is mirrored. To mirror only some (for a small hosted database),
+copy [`config/mirror.example.yaml`](config/mirror.example.yaml) to `config/mirror.yaml` and
+list the `jurisdictions` (and extra `regulators`, or `exclude_regulators`) to enable, or pass
+`--jurisdiction gb --jurisdiction se`, `--regulator <id>`, `--exclude-regulator <id>` for one
+run (a flag replaces the file's list of the same kind). Switching a jurisdiction on later
+copies its items in full; switching one off deletes its items from the mirror and needs
+`--allow-delete`. An unknown jurisdiction or regulator id is an error that lists the known
+ones. The `regulators` table always lists every regulator, with a `mirrored` flag, and
+`--dry-run` shows items to add and remove per regulator. A real database of about 24,000 items is about 47 MB in Postgres.
 
 ## Reference
 
