@@ -4,6 +4,8 @@ All notable changes to reg-radar are documented here, grouped by day. Entries ar
 
 ## 2026-12-20
 
+**pypdf is updated to 6.21.4** — picks up upstream security fixes for malformed PDFs (bounded xref and page-attribute handling, a loop fix when cloning objects), in the direct pin and all three hashed lockfiles.
+
 **The operator skill now covers the Postgres mirror** — how to run it safely on a restored copy, set its scope, read its refusals, and tell from the target what was mirrored and when.
 
 **Choosing jurisdictions is now a documented setup step** — the README's Quick start and the onboarding skill explain the two independent settings: what is collected (`reg-radar setup`, stored in `config/modules.yaml`) and what is mirrored to Postgres (`config/mirror.yaml`).
