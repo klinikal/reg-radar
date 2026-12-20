@@ -1,0 +1,84 @@
+name: collect-and-mirror
+
+# One collection pass on a GitHub-hosted runner, mirrored to Postgres, with the
+# collector's SQLite state kept in an object store between runs. Off until the
+# repository variable COLLECT_SCHEDULE_ENABLED is 'true' and the three secrets
+# are set; until then every run ends with a notice and exit 0, so a fork never
+# starts collecting. See wiki/content/job-collect-and-mirror.md.
+
+"on":
+  schedule:
+    # 04:17 UTC daily - clear of source-health-nightly (03:00) and of the
+    # collector's own default 06:00 UTC run.
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Collect and mirror dry-run only: no live mirror, no state upload"
+        type: boolean
+        default: false
+      allow_empty_state:
+        description: "Allow a missing state object (the very first run only)"
+        type: boolean
+        default: false
+
+# Read-only: nothing here files issues or writes to the repository.
+permissions:
+  contents: read
+
+# Two runs must never overlap (they would race on the state object).
+concurrency:
+  group: collect-and-mirror
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # FlareSolverr so cloudflare_protected sources are fetched like production.
+    services:
+      flaresolverr:
+        image: ghcr.io/flaresolverr/flaresolverr:latest
+        ports:
+          - 8191:8191
+    env:
+      COLLECT_SCHEDULE_ENABLED: ${{ vars.COLLECT_SCHEDULE_ENABLED }}
+      COLLECT_JURISDICTIONS: ${{ vars.COLLECT_JURISDICTIONS }}
+      STATE_KEEP_DAYS: ${{ vars.STATE_KEEP_DAYS }}
+      MIRROR_DATABASE_URL: ${{ secrets.MIRROR_DATABASE_URL }}
+      STATE_URL: ${{ secrets.STATE_URL }}
+      STATE_TOKEN: ${{ secrets.STATE_TOKEN }}
+      FLARESOLVERR_URL: http://localhost:8191
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      # Stdlib only: decides whether the rest runs and says why if not.
+      - name: Check configuration
+        id: gate
+        run: python -m scripts.collect_and_mirror --gate
+
+      - name: Install dependencies
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          pip install --no-cache-dir --require-hashes --no-deps -r collector/requirements.lock
+          pip install --no-cache-dir --no-deps -e .
+          pip install --no-cache-dir "psycopg[binary]==3.3.10"
+
+      - name: Install Playwright Chromium
+        if: steps.gate.outputs.run == 'true'
+        run: playwright install --with-deps chromium
+
+      - name: Collect and mirror
+        if: steps.gate.outputs.run == 'true'
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          ALLOW_EMPTY_STATE: ${{ inputs.allow_empty_state }}
+        run: |
+          args=()
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          if [ "$ALLOW_EMPTY_STATE" = "true" ]; then args+=(--allow-empty-state); fi
+          python -m scripts.collect_and_mirror "${args[@]}"

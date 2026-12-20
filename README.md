@@ -119,6 +119,27 @@ ancestor it newly brings, copies those items in full; switching one off or narro
 ones. The `regulators` table always lists every regulator, with a `mirrored` flag, and
 `--dry-run` shows items to add and remove per regulator. A real database of about 24,000 items is about 47 MB in Postgres.
 
+## Run it without a server
+
+To keep a hosted, always-current copy without a machine that is always on, the
+`collect-and-mirror` GitHub Actions workflow does one collection pass a day on a GitHub-hosted
+runner and mirrors it to Postgres. The collector's SQLite state is kept in an object store
+(Supabase Storage or any HTTP object endpoint that accepts GET and PUT with a bearer token)
+between runs. It is off until you set the repository variables `COLLECT_SCHEDULE_ENABLED=true`
+and `COLLECT_JURISDICTIONS` (country ids, e.g. `gb se`, the same meaning as everywhere else) and
+the secrets `MIRROR_DATABASE_URL`, `STATE_URL` and `STATE_TOKEN`; a fork does nothing. The
+database host must be IPv4-reachable (GitHub-hosted runners have no IPv6; use Supabase's
+session pooler). Some regulators block hosted runners: run the same command on any machine on
+a weekly timer instead, against the same state and mirror:
+
+```bash
+python -m scripts.collect_and_mirror --jurisdictions "gb se" --dry-run   # no external write
+python -m scripts.collect_and_mirror --jurisdictions "gb se"
+```
+
+Details, the state-protection rules and the exact storage calls:
+[wiki](wiki/content/job-collect-and-mirror.md).
+
 ## Reference
 
 Everything else — every module, config file, script, workflow and runbook — lives in
