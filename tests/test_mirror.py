@@ -357,6 +357,121 @@ def test_empty_source_and_emptied_small_table_are_refused(pg, source, capsys):
     assert _counts(url, schema)["items"] == 3
 
 
+# --- scope ---------------------------------------------------------------------------
+
+def _scope_db(source):
+    """Adds regulators r2 (gb) and r3 (se), each with items and dependent rows. r1 is eu."""
+    c = sqlite3.connect(source)
+    for rid, jur in (("r2", "gb"), ("r3", "se")):
+        c.execute("INSERT INTO regulators (id, name, jurisdiction, enabled, mica_competent_authority, updated_at) "
+                  "VALUES (?, ?, ?, 1, 0, '2026-01-01 00:00:00.000000')", (rid, rid, jur))
+        for n in range(3):
+            iid = f"{rid}-{n}"
+            c.execute("INSERT INTO items (id, regulator_id, title, fetched_at, updated_at, source_tags, content_tags) "
+                      "VALUES (?, ?, 't', '2026-01-05 00:00:00.000000', '2026-01-05 00:00:00.000000', '[]', '[]')", (iid, rid))
+            c.execute("INSERT INTO item_labels (item_id, axis, value) VALUES (?, 'document_type', 'news')", (iid,))
+            c.execute("INSERT INTO classifications (item_id, axis, value, by, confidence, taxonomy_version, created_at) "
+                      "VALUES (?, 'document_type', 'news', 'rule', 0.9, 1, '2026-01-05 00:00:00.000000')", (iid,))
+            c.execute("INSERT INTO item_artefacts (item_id, path, mime, sha256, bytes, fetched_at) "
+                      "VALUES (?, 'p', 'm', 's', 1, '2026-01-05 00:00:00.000000')", (iid,))
+    c.commit()
+    c.close()
+
+
+def _regs(url, schema, table="items", col="regulator_id"):
+    return sorted(r[0] for r in _query(url, f'SELECT DISTINCT {col} FROM "{schema}"."{table}"'))
+
+
+def _flags(*juris):
+    out = []
+    for j in juris:
+        out += ["--jurisdiction", j]
+    return out
+
+
+def test_scoped_first_run_copies_only_enabled_regulators_in_every_dependent_table(pg, source, capsys):
+    url, schema = pg
+    _scope_db(source)
+    assert _run(source, schema, *_flags("eu", "gb")) == 0
+    assert _regs(url, schema) == ["r1", "r2"]
+    assert _counts(url, schema)["items"] == 6
+    assert {r[0] for r in _query(url, f'SELECT item_id FROM "{schema}".classifications')} == \
+        {"a", "r2-0", "r2-1", "r2-2"}
+    assert not any(r[0].startswith("r3") for r in _query(url, f'SELECT item_id FROM "{schema}".item_artefacts'))
+    assert not any(r[0].startswith("r3") for r in _query(url, f'SELECT item_id FROM "{schema}".item_labels'))
+    assert dict(_query(url, f'SELECT id, mirrored FROM "{schema}".regulators')) == {"r1": True, "r2": True, "r3": False}
+    assert _counts(url, schema)["runs"] == 1 and _counts(url, schema)["source_errors"] == 1
+    scope = _query(url, f"SELECT value FROM \"{schema}\".config WHERE key = 'scope'")[0][0]
+    assert scope["jurisdictions"] == ["eu", "gb"] and scope["mirrored_regulators"] == ["r1", "r2"]
+
+
+def test_enabling_a_jurisdiction_backfills_it_and_leaves_the_rest_untouched(pg, source):
+    url, schema = pg
+    _scope_db(source)
+    assert _run(source, schema, *_flags("eu", "gb")) == 0
+    before = _xmins(url, schema, "items", "id")
+    report, problems, detail = mirror.run(mirror.build_parser().parse_args(
+        ["--source", str(source), "--target-url-env", URL_ENV, "--schema", schema, "--dry-run", *_flags("eu", "gb", "se")]))
+    assert detail["by_regulator"]["r3"] == {"add": 3, "remove": 0} and detail["newly_enabled"] == ["r3"]
+    assert _counts(url, schema)["items"] == 6  # dry run wrote nothing
+    assert _run(source, schema, *_flags("eu", "gb", "se")) == 0
+    after = _xmins(url, schema, "items", "id")
+    assert _regs(url, schema) == ["r1", "r2", "r3"]
+    assert all(after[k] == before[k] for k in before)
+    assert _counts(url, schema)["classifications"] == 7 and _counts(url, schema)["item_artefacts"] == 7
+
+
+def test_disabling_is_refused_without_allow_delete_and_removes_exactly_its_rows(pg, source, capsys):
+    url, schema = pg
+    _scope_db(source)
+    assert _run(source, schema) == 0
+    capsys.readouterr()
+    assert _run(source, schema, *_flags("eu", "gb")) == 1
+    err = capsys.readouterr().err
+    assert "the mirror scope changed: switching off r3 (3 items)" in err and "--allow-delete" in err
+    assert _counts(url, schema)["items"] == 9 and _regs(url, schema) == ["r1", "r2", "r3"]
+    assert _run(source, schema, *_flags("eu", "gb"), "--allow-delete") == 0
+    assert _regs(url, schema) == ["r1", "r2"]
+    assert not any(r[0].startswith("r3") for r in _query(url, f'SELECT item_id FROM "{schema}".classifications'))
+    assert _counts(url, schema)["regulators"] == 3
+
+
+def test_unknown_jurisdiction_or_regulator_is_an_error_listing_known_values(pg, source, capsys):
+    url, schema = pg
+    _scope_db(source)
+    assert _run(source, schema, "--jurisdiction", "zz") == 1
+    err = capsys.readouterr().err
+    assert "unknown jurisdiction: zz. Known jurisdictions: eu, gb, se" in err
+    assert _run(source, schema, "--regulator", "nope") == 1
+    assert "unknown regulator: nope. Known regulators: r1, r2, r3" in capsys.readouterr().err
+    assert _query(url, "SELECT count(*) FROM information_schema.schemata WHERE schema_name = %s", (schema,))[0][0] == 0
+
+
+def test_config_file_flags_override_regulator_and_exclude(pg, source, tmp_path):
+    url, schema = pg
+    _scope_db(source)
+    cfg = tmp_path / "mirror.yaml"
+    cfg.write_text("jurisdictions: [gb]\nregulators: [r3]\nexclude_regulators: [r2]\n")
+    assert _run(source, schema, "--config", str(cfg)) == 0
+    assert _regs(url, schema) == ["r3"]  # gb enabled, r2 excluded, r3 added by id
+    assert _run(source, schema, "--config", str(cfg), "--exclude-regulator", "r3", "--allow-delete") == 0
+    assert _regs(url, schema) == ["r2"]  # the flag replaced the file's exclude list
+    assert _run(source, schema, "--config", str(tmp_path / "missing.yaml")) == 1
+
+
+def test_a_target_created_by_the_previous_version_is_upgraded(pg, source):
+    url, schema = pg
+    import psycopg
+
+    _scope_db(source)
+    assert _run(source, schema) == 0
+    with psycopg.connect(url, autocommit=True) as c:  # back to the shape before `mirrored` existed
+        c.execute(f'ALTER TABLE "{schema}".regulators DROP COLUMN mirrored')
+    assert _run(source, schema, *_flags("eu")) == 1  # shrinking is refused, but the upgrade ran in the same transaction
+    assert _run(source, schema, *_flags("eu"), "--allow-delete") == 0
+    assert dict(_query(url, f'SELECT id, mirrored FROM "{schema}".regulators')) == {"r1": True, "r2": False, "r3": False}
+
+
 # --- field-for-field comparison, shared by the small and the real-database tests ------
 
 _ITEM_FIELDS = [c for c, _ in mirror._ITEM_COLS]

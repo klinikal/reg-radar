@@ -1,7 +1,7 @@
 ---
 title: python -m regradar.mirror
 type: cli
-sources: [regradar/mirror.py, regradar/mirror.sql]
+sources: [regradar/mirror.py, regradar/mirror.sql, config/mirror.example.yaml]
 last-verified: 2026-12-20
 ---
 
@@ -34,6 +34,23 @@ project can apply the same file after `SET search_path TO <schema>`.
 Timestamps are `timestamptz`, JSON text columns are `json`, 0/1 flags are
 `boolean`. A stored timestamp that does not parse stops the run with the
 table, column and row id.
+
+Scope: `config/mirror.yaml` (`jurisdictions`, `regulators`,
+`exclude_regulators`; see `config/mirror.example.yaml`) or the repeatable flags
+`--jurisdiction`, `--regulator`, `--exclude-regulator` (a flag replaces the
+file's list of the same kind; `--config` names another file). No scope means
+everything. In scope is the whole regulator: its items and their labels,
+classifications and artefact rows. `regulators` is always full, with a
+`mirrored` boolean; `runs` and `source_errors` are always full. The applied
+scope is stored in `sync_state` (`scope`) and as the `scope` config row. When
+it changes, newly enabled regulators' items are copied in full whatever the
+cursor says; regulators switched off have their items deleted, which is
+refused without `--allow-delete` (the message names the regulators and item
+counts). An unknown jurisdiction or regulator id is an error listing the known
+values. `--dry-run` prints add/remove counts per regulator. Tag and label
+vocabulary config rows still count the whole source, not the scope.
+`mirror.sql` adds the `mirrored` column to a target created by an earlier
+version (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`).
 
 Deletion guard: reg-radar never deletes items, so a run is refused (non-zero
 exit, nothing written, the transaction rolls back) when the source has 0
