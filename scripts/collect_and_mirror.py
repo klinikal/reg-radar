@@ -43,7 +43,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import yaml
+# Third-party imports are made inside the functions that need them: `--gate` runs in the
+# workflow before dependencies are installed, so importing this module must need the
+# standard library only.
 
 logger = logging.getLogger("collect_and_mirror")
 
@@ -271,6 +273,8 @@ def write_selection(entries: list[str], regulators_path: str, jurisdictions_path
         selected = _resolve_modules(regulators, doc, jurisdictions_path, "COLLECT_JURISDICTIONS")
     except ModulesConfigError as e:
         raise ValueError(str(e)) from None
+    import yaml
+
     Path(out_path).write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     return selected
 
