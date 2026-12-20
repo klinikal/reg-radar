@@ -578,19 +578,29 @@ def test_scope_empty_is_no_regulators():
 
 
 def test_scope_star_means_all():
-    assert source_health.resolve_issue_scope("gb/*, *", _REGS, _JURIS) is None
+    assert source_health.resolve_issue_scope("gb, *", _REGS, _JURIS) is None
 
 
-def test_scope_matches_jurisdiction_wildcards_and_ids():
-    assert source_health.resolve_issue_scope("gb/*", _REGS, _JURIS) == {"uk-fca"}
-    assert source_health.resolve_issue_scope("gb/* se-fi", _REGS, _JURIS) == {"uk-fca", "se-fi"}
-    assert source_health.resolve_issue_scope("esma,eu/*", _REGS, _JURIS) == {"esma", "se-fi"}  # eu/* includes member states
+def test_scope_uses_the_one_meaning_of_a_jurisdiction():
+    assert source_health.resolve_issue_scope("gb", _REGS, _JURIS) == {"uk-fca"}
+    assert source_health.resolve_issue_scope("gb se-fi", _REGS, _JURIS) == {"uk-fca", "se-fi"}
+    assert source_health.resolve_issue_scope("eu", _REGS, _JURIS) == {"esma"}            # EU-wide bodies only
+    assert source_health.resolve_issue_scope("se", _REGS, _JURIS) == {"se-fi", "esma"}   # plus its ancestor's bodies
+    assert source_health.resolve_issue_scope("esma,se", _REGS, _JURIS) == {"esma", "se-fi"}
+
+
+def test_the_old_wildcard_form_is_refused_with_what_to_write():
+    from regradar.registry import ModulesConfigError
+    with pytest.raises(ModulesConfigError) as exc:
+        source_health.resolve_issue_scope("eu/*", _REGS, _JURIS)
+    assert "Write `eu`" in str(exc.value) and "SOURCE_HEALTH_ISSUE_SCOPE" in str(exc.value)
 
 
 def test_scope_rejects_an_unknown_id():
     from regradar.registry import ModulesConfigError
-    with pytest.raises(ModulesConfigError):
-        source_health.resolve_issue_scope("nope", _REGS, _JURIS)
+    with pytest.raises(ModulesConfigError) as exc:
+        source_health.resolve_issue_scope("swden nope", _REGS, _JURIS)
+    assert "'swden'" in str(exc.value) and "`se`" in str(exc.value) and "'nope'" in str(exc.value)
 
 
 def _two_regulators():

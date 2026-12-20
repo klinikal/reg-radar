@@ -11,7 +11,7 @@ from sqlalchemy.exc import OperationalError
 from regradar.classification import winning_classification_rows
 from regradar.document import build_frontmatter, effective_body_md, frontmatter_to_json_safe
 from regradar.profiles import DOCUMENT_TYPE_AXIS, INSTRUMENT_AXIS
-from regradar.changes import DATASET_IMPORT_CURSOR_KEY, CursorError, decode_cursor, encode_cursor
+from regradar.changes import CONFIG_ERROR_KEY, DATASET_IMPORT_CURSOR_KEY, CursorError, decode_cursor, encode_cursor
 
 logger = logging.getLogger(__name__)
 
@@ -808,6 +808,16 @@ def get_items_since(engine, since: str, limit: int = 100, profile=None) -> list[
     return [_row_to_dict(r, keys) for r in rows]
 
 
+def _config_error(conn) -> str | None:
+    """The message the collector stored when config/modules.yaml could not be
+    applied (and it exited), or None."""
+    try:
+        row = conn.execute(text("SELECT value FROM sync_state WHERE key = :key"), {"key": CONFIG_ERROR_KEY}).fetchone()
+    except OperationalError:
+        return None
+    return row[0] if row and row[0] else None
+
+
 def _dataset_import_state(conn) -> dict | None:
     """The `reg-radar import-dataset` sync cursor, or None if this database
     was never seeded from a published dataset. `generated_at` is decoded
@@ -903,13 +913,15 @@ def get_health(engine) -> dict:
         row = conn.execute(text(sql)).fetchone()
         stalled_rows = conn.execute(text(stalled_sql), {"threshold": _stall_threshold_runs()}).fetchall()
         dataset_import = _dataset_import_state(conn)
+        config_error = _config_error(conn)
     stalled_sources = [
         {"regulator_id": r[0], "source_label": r[1], "consecutive_empty_runs": r[2]}
         for r in stalled_rows
     ]
     blocked_sources = get_blocked_sources(engine)
     if row is None:
-        return {"status": "no_runs", "latest_run": None, "age_seconds": None, "db_integrity": "unknown",
+        return {"status": "config_error" if config_error else "no_runs", "config_error": config_error,
+                "latest_run": None, "age_seconds": None, "db_integrity": "unknown",
                 "stalled_sources": stalled_sources, "blocked_sources": blocked_sources,
                 "detail_fetch_failures": [], "dataset_import": dataset_import}
     latest = _row_to_dict(row, keys)
@@ -924,7 +936,8 @@ def get_health(engine) -> dict:
     else:
         db_integrity = "ok" if integrity_flag else "corrupted"
     detail_fetch_failures = json.loads(latest.pop("detail_fetch_failures") or "[]")
-    return {"status": latest["status"], "latest_run": latest, "age_seconds": age_seconds, "db_integrity": db_integrity,
+    return {"status": "config_error" if config_error else latest["status"], "config_error": config_error,
+            "latest_run": latest, "age_seconds": age_seconds, "db_integrity": db_integrity,
             "stalled_sources": stalled_sources, "blocked_sources": blocked_sources,
             "detail_fetch_failures": detail_fetch_failures,
             "dataset_import": dataset_import}

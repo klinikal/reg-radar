@@ -1,10 +1,21 @@
 # Scope of `python -m regradar.mirror`. Copy to config/mirror.yaml (or pass
-# --config <path>). No file and no flags mirrors everything.
+# --config <path>). No file and no flags mirrors everything that was
+# collected: it is your own data, not extra.
+#
+# A jurisdiction id means the same here as in config/modules.yaml: that
+# country's own regulators PLUS those of its ancestors. `se` is Sweden's
+# regulators and the EU-wide bodies (ESMA, EBA, EIOPA, AMLA); never Malta or
+# France. `eu` is the EU-wide bodies only. Several countries: list them.
+# `*` is everything. A misspelt id stops the run with suggestions.
 #
 # In scope means the whole regulator: its items, labels, classifications and
 # artefact rows. The `regulators` table is always mirrored in full, with a
-# `mirrored` flag. Switching a regulator on later backfills it; switching one
-# off deletes its items from the mirror and needs --allow-delete.
-jurisdictions: [gb, eu, se]   # regulators.jurisdiction values; empty or absent = all
-regulators: []                # extra regulator ids to include, whatever their jurisdiction
-exclude_regulators: []        # ids to leave out even if their jurisdiction is enabled
+# `mirrored` flag. Switching a country on later backfills it (ancestors
+# included); anything that would remove items from the mirror needs
+# --allow-delete.
+#
+# Nothing below is selected until you list it. Example: a Sweden-only reader:
+#   jurisdictions: [se]
+jurisdictions: []             # country ids; empty = everything collected
+regulators: []                # extra regulator ids to include, whatever their country
+exclude_regulators: []        # regulator ids to leave out even if a country brings them

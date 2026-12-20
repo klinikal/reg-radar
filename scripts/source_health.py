@@ -486,11 +486,12 @@ def resolve_issue_scope(spec: str | None, regulators: list[dict],
     regulator" (`*`) and an empty set for no scope.
 
     Entries are comma- or whitespace-separated and take the same form as
-    modules.yaml ids (`gb/*`, `eu/*`, `se-fi`), resolved by the collector's own
-    module resolver rather than a second matcher, so a jurisdiction wildcard
-    includes its descendants exactly as it does for collection. An id or
-    jurisdiction the registry does not know raises ModulesConfigError: a typo
-    in the variable should fail the job, not silently file nothing."""
+    modules.yaml ids (`gb`, `se`, `se-fi`, `*`), resolved by regradar.selection
+    through the collector's own module resolver rather than a second matcher:
+    a country is its own regulators plus its ancestors'. An id the registry
+    does not know raises ModulesConfigError naming every bad value with
+    suggestions: a typo in the variable should fail the job, not silently
+    file nothing."""
     entries = [e for e in re.split(r"[,\s]+", spec or "") if e]
     if not entries:
         return set()
@@ -552,7 +553,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument(
         "--issue-scope", default=os.getenv("SOURCE_HEALTH_ISSUE_SCOPE", ""),
         help="Regulators whose failures open, update and close issues, in the modules.yaml form "
-             "(gb/*, eu/*, se-fi), comma or space separated; * for all. Default: $SOURCE_HEALTH_ISSUE_SCOPE; "
+             "(gb, se, se-fi), comma or space separated; * for all. Default: $SOURCE_HEALTH_ISSUE_SCOPE; "
              "empty files nothing.",
     )
     parser.add_argument(

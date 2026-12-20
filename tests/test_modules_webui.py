@@ -61,7 +61,7 @@ def regulators_dir(tmp_path):
     return d
 
 
-def _client(tmp_path, monkeypatch, regulators_dir, modules_yaml=None, collect_all=False):
+def _client(tmp_path, monkeypatch, regulators_dir, modules_yaml=None):
     import webui.app as app_module
 
     modules_path = tmp_path / "modules.yaml"
@@ -72,7 +72,6 @@ def _client(tmp_path, monkeypatch, regulators_dir, modules_yaml=None, collect_al
     monkeypatch.setenv("TAXONOMY_PATH", "config/taxonomy.yaml")
     monkeypatch.setenv("JURISDICTIONS_PATH", "config/jurisdictions.yaml")
     monkeypatch.setenv("ACTIVITIES_PATH", "config/activities.yaml")
-    monkeypatch.setenv("REGRADAR_COLLECT_ALL", "true" if collect_all else "")
     monkeypatch.setattr(app_module, "REGULATORS_PATH", str(regulators_dir))
     monkeypatch.setattr(app_module, "MODULES_PATH", str(modules_path))
     monkeypatch.setattr(app_module, "PROFILES_DIR", "config/profiles")
@@ -103,7 +102,7 @@ EU_ONLY = """
     defaults:
       on_enable: new_only
     modules:
-      - id: eu/*
+      - id: eu
 """
 
 
@@ -115,7 +114,7 @@ def test_no_modules_file_explains_that_nothing_is_collected(tmp_path, monkeypatc
     body = client.get("/").text
     assert "This install is not collecting anything yet" in body
     assert "modules.yaml" in body
-    assert "REGRADAR_COLLECT_ALL" in body
+    assert "reg-radar setup" in body
     # The state it replaces must be gone.
     assert "No items match these filters." not in body
 
@@ -141,7 +140,7 @@ def test_unselected_jurisdiction_names_it_and_gives_the_enable_command(tmp_path,
     assert "Singapore" in body                       # names the jurisdiction
     assert "MAS" in body                             # names the regulator
     assert "nothing has ever been collected from" in body
-    assert "reg-radar modules enable sg/*" in body   # the enable path
+    assert "reg-radar modules enable sg" in body   # the enable path
     assert "cannot be backfilled" in body or "most recent items" in body
 
 
@@ -154,12 +153,12 @@ def test_unselected_regulator_filter_suggests_the_regulator_not_the_wildcard(
     from webui.modules import enable_hint
 
     assert enable_hint("us", {"us-sec"}, {"us-sec", "us-cftc"}) == "us-sec"
-    assert enable_hint("us", {"us-sec", "us-cftc"}, {"us-sec", "us-cftc"}) == "us/*"
+    assert enable_hint("us", {"us-sec", "us-cftc"}, {"us-sec", "us-cftc"}) == "us"
 
 
 def test_a_profile_scoped_to_an_uncollected_jurisdiction_is_explained(
         tmp_path, monkeypatch, regulators_dir):
-    # The issue's named walkthrough: install collecting only eu/*, profile
+    # The issue's named walkthrough: install collecting only eu, profile
     # scoped to Singapore. No Singapore profile ships, so one is written
     # into a test-local profiles dir.
     import webui.app as app_module
@@ -175,7 +174,7 @@ def test_a_profile_scoped_to_an_uncollected_jurisdiction_is_explained(
     body = client.get("/", params={"profile": "sg-casp"}).text
     assert "No module is enabled for" in body
     assert "Singapore" in body
-    assert "reg-radar modules enable sg/*" in body
+    assert "reg-radar modules enable sg" in body
 
 
 # --- reason 3: selected, but the registry force-disabled it ----------------
@@ -240,7 +239,7 @@ def test_modules_view_distinguishes_the_three_module_states(tmp_path, monkeypatc
         defaults:
           on_enable: new_only
         modules:
-          - id: eu/*
+          - id: eu
             schedule: "0 6 * * *"
           - id: dk-dfsa
     """
@@ -271,17 +270,6 @@ def test_modules_view_survives_a_missing_modules_file(tmp_path, monkeypatch, reg
     assert ">collecting<" not in resp.text
 
 
-def test_collect_all_env_var_collects_the_whole_registry(tmp_path, monkeypatch, regulators_dir):
-    client, _, _ = _client(tmp_path, monkeypatch, regulators_dir, modules_yaml=None, collect_all=True)
-
-    body = client.get("/modules").text
-    assert "REGRADAR_COLLECT_ALL" in body
-    # sg-mas is collected here even though no modules.yaml selects it...
-    assert ">collecting<" in body
-    # ...but the registry still wins on `false` for dk-dfsa.
-    assert ">registry-disabled<" in body
-
-
 # --- the registry must be visible, not just the database ------------------
 
 def test_uncollected_regulators_are_offered_as_filters_and_flagged(tmp_path, monkeypatch, regulators_dir):
@@ -305,7 +293,7 @@ def test_module_state_is_reread_when_modules_yaml_changes(tmp_path, monkeypatch,
     assert "No module is enabled for" in client.get("/", params={"jurisdiction": "sg"}).text
 
     modules_path = tmp_path / "modules.yaml"
-    modules_path.write_text(textwrap.dedent(EU_ONLY) + "  - id: sg/*\n")
+    modules_path.write_text(textwrap.dedent(EU_ONLY) + "  - id: sg\n")
     os_mtime_bump(modules_path)
 
     body = client.get("/", params={"jurisdiction": "sg"}).text

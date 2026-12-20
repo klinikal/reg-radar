@@ -48,10 +48,10 @@ gets an issue filed for it).
 
 `python -m scripts.source_health` files issues only for the regulators in the issue scope
 (`--issue-scope`, default `$SOURCE_HEALTH_ISSUE_SCOPE`): comma- or space-separated entries in
-the `modules.yaml` form (`gb/*`, `eu/*`, `se-fi`), resolved by the collector's own
-`_resolve_modules`, so a jurisdiction includes its descendants. `*` means every regulator;
+the `modules.yaml` form (`gb`, `se`, `se-fi`), resolved by the collector's own
+`_resolve_modules` through `regradar.selection`, so a country is its own regulators plus its ancestors'. `*` means every regulator;
 empty or unset means none, which is the default. An unknown id raises
-`ModulesConfigError` and fails the run. `--no-file-issues` files nothing whatever the scope.
+`ModulesConfigError` naming every bad value with suggestions and fails the run. `--no-file-issues` files nothing whatever the scope.
 Every run, in or out of scope, ends with a Markdown report (counts, then one table of
 failed, blocked and warned sources with the reason and whether an issue is filed),
 appended to the file named by `GITHUB_STEP_SUMMARY` or printed to stdout when that is unset.

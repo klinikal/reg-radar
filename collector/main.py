@@ -13,6 +13,7 @@ from apscheduler.triggers.cron import CronTrigger
 
 from collector.detail import fetch_detail_body
 from collector.fetcher import fetch_source
+from regradar.changes import CONFIG_ERROR_KEY
 from collector.storage import (
     regulator_has_items,
     check_db_integrity,
@@ -31,6 +32,7 @@ from collector.storage import (
     record_source_error,
     reset_source_blocked,
     reset_source_empty_runs,
+    set_sync_state,
     reset_source_errors,
     set_page_watch_baseline,
     upsert_regulator,
@@ -42,7 +44,6 @@ from regradar.registry import (
     MODULE_ON_ENABLE_VALUES,
     BackfillNotSupportedError,
     ModulesConfigError,
-    _env_flag,
     _load_modules_file,
     _load_regulators_file,
     _parse_backfill_from,
@@ -185,70 +186,6 @@ def apply_on_enable(engine, regulators: list[dict]) -> None:
         )
         if on_enable in ("backfill_all", "backfill_from"):
             _log_backfill_route(reg, on_enable)
-
-
-MODULES_MIGRATION_YAML = """\
-# Written automatically when this install was upgraded to the modular
-# collection model (issue #48). It reproduces the pre-upgrade behaviour
-# exactly: every EU/EEA regulator, plus the UK.
-#
-# This file is yours - reg-radar never rewrites it once it exists, and it is
-# gitignored so `git pull` never touches it. See config/modules.example.yaml
-# and the README's "Modules" section for the full schema.
-version: 1
-
-defaults:
-  schedule: "0 6 * * *"
-  on_enable: new_only
-
-modules:
-  - id: eu/*
-  - id: gb/*
-"""
-
-
-def _migrate_modules_file(engine, modules_path: str) -> None:
-    """Writes the eu/* + gb/* modules.yaml on an existing install's first run
-    after upgrading, so nobody silently stops collecting. Deliberately
-    visible (a real file the operator can read and edit) rather than a
-    deprecation-warning grace period - it teaches the new model on first
-    contact.
-
-    "Existing install" is "the database already holds items". A fresh install
-    has none, and gets the new default instead: collect nothing until
-    `reg-radar setup` runs. If the file can't be written (read-only config
-    mount), warn and leave it - the caller then falls through to whichever
-    state applies, and the operator has a message naming the problem."""
-    if os.path.exists(modules_path):
-        return
-    if _env_flag("REGRADAR_COLLECT_ALL"):
-        return  # an explicit operator choice already covers this install
-    try:
-        with engine.connect() as conn:
-            has_items = conn.execute(sa_text("SELECT 1 FROM items LIMIT 1")).first() is not None
-    except Exception as e:
-        logger.warning("Could not check for existing items while migrating to modules: %s", e)
-        return
-    if not has_items:
-        return
-    try:
-        os.makedirs(os.path.dirname(modules_path) or ".", exist_ok=True)
-        with open(modules_path, "w") as f:
-            f.write(MODULES_MIGRATION_YAML)
-    except OSError as e:
-        logger.warning(
-            "This install has collected items but has no %s, and it could not be written (%s). "
-            "Collection now requires a module selection - create that file (see "
-            "config/modules.example.yaml) or set REGRADAR_COLLECT_ALL=true.",
-            modules_path, e,
-        )
-        return
-    logger.info(
-        "Upgraded to modular collection: wrote %s selecting eu/* and gb/*, which reproduces exactly "
-        "what this install collected before. Edit it to add or drop regulators; see the README's "
-        "Modules section.",
-        modules_path,
-    )
 
 
 def _apply_source_label_defaults(engine, taxonomy, item_id: str, source_labels: dict) -> None:
@@ -742,12 +679,12 @@ def main():
     logger.info("Initialising database at %s", cfg["db_path"])
     engine = init_db(cfg["db_path"])
 
-    _migrate_modules_file(engine, cfg["modules_path"])
-
     logger.info("Loading regulators from %s", config_path)
     regulators = load_regulators(
         config_path, modules_path=cfg["modules_path"], jurisdictions_path=cfg["jurisdictions_path"],
+        on_config_error=lambda message: set_sync_state(engine, CONFIG_ERROR_KEY, message),
     )
+    set_sync_state(engine, CONFIG_ERROR_KEY, "")  # a good selection clears an earlier error
     # Before anything is fetched, and before the empty-selection exit below,
     # so switching everything off is recorded as a disable rather than as
     # silence (issue #51).

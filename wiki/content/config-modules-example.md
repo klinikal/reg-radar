@@ -11,9 +11,9 @@ Template and worked example for `config/modules.yaml`, the per-install selection
 
 ## How it works
 
-Top-level `version: 1`. A `defaults` block sets a `schedule` (cron expression) and `on_enable` policy (`new_only` | `backfill_from` | `backfill_all`) inherited by any module without its own. Under `modules`, each entry has an `id`, either an explicit regulator id from `config/regulators/*.yaml` (e.g. `uk-fca`) or a jurisdiction wildcard (`eu/*`) that expands to every regulator in that jurisdiction and its descendants per `config/jurisdictions.yaml`.
+Top-level `version: 1`. A `defaults` block sets a `schedule` (cron expression) and `on_enable` policy (`new_only` | `backfill_from` | `backfill_all`) inherited by any module without its own. Under `modules`, each entry has an `id`, either a country id (`se`: that country's own regulators plus those of its ancestors, here the EU-wide bodies; never siblings or descendants), `*` (everything, only by asking) or an explicit regulator id from `config/regulators/*.yaml` (e.g. `uk-fca`). The old `<id>/*` form no longer exists and is refused with what to write. `regradar.selection` decides this for collection, the mirror scope and the source-health issue scope alike. A misspelt id fails loudly: every bad value is named with its entry number and the nearest valid ids, and the collector exits at start-up (health reports `config_error`).
 
-Resolution order, narrower always winning: (1) `defaults`, (2) jurisdiction wildcard, (3) explicit module id, (4) `sources:` within a module (narrows to specific source labels, e.g. `sources: [news, warnings]`).
+Resolution order, narrower always winning: (1) `defaults`, (2) a country or `*` entry (first in file order that selects the regulator), (3) the regulator named by id, (4) `sources:` within a module (narrows to specific source labels, e.g. `sources: [news, warnings]`).
 
 The registry always wins on `false`: any regulator `config/regulators/` marks `enabled: false` is never collected however explicitly selected here, and the collector logs a WARNING when this override applies.
 
@@ -23,7 +23,7 @@ The registry always wins on `false`: any regulator `config/regulators/` marks `e
 
 Switching a module OFF is non-destructive: already-collected data (including `page_watch` baselines) stays in the database.
 
-With no `config/modules.yaml` at all, the collector collects nothing and says so; set `REGRADAR_COLLECT_ALL=true` to collect the whole registry instead.
+With no `config/modules.yaml` at all, the collector collects nothing and says so. The shipped example selects nothing; no default picks a country for you. Put `*` in the file to collect everything.
 
 ## Inputs
 
@@ -36,9 +36,10 @@ Drives which regulators and sources the collector actually schedules and fetches
 ## How to run or invoke
 
 ```
-reg-radar setup                      # pick jurisdictions and regulators
-reg-radar modules list               # what this install collects
-reg-radar modules enable eu/*        # adjust it later
+reg-radar setup                          # asks which countries you operate in
+reg-radar modules list                   # what this install collects, and why
+reg-radar modules list --jurisdictions   # the country ids you can choose
+reg-radar modules enable se              # adjust it later (Sweden plus the EU-wide bodies)
 ```
 
 Or hand-edit: `cp config/modules.example.yaml config/modules.yaml`. Note that `reg-radar modules enable/disable` rewrites the file through a YAML dump, so hand-written comments are not preserved; the previous version is kept as `modules.yaml.bak`.

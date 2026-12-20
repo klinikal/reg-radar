@@ -11,9 +11,9 @@
     have been quiet.
   </p>
   <p class="fix">
-    Choose which regulators to collect by copying <code>config/modules.example.yaml</code> to
-    <code>config/modules.yaml</code> and editing it, then restarting the collector. To collect the
-    whole catalogue instead, set <code>REGRADAR_COLLECT_ALL=true</code>.
+    Choose your countries with <code>reg-radar setup</code> (or copy
+    <code>config/modules.example.yaml</code> to <code>config/modules.yaml</code> and list country
+    ids such as <code>se</code>), then restart the collector. <code>*</code> selects everything.
   </p>
 
 {% elif empty_state.reason == "modules_invalid" %}

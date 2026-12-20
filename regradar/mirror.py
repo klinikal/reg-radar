@@ -41,6 +41,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from regradar.selection import SelectionError, select, validate
 from regradar.changes import CursorError, decode_cursor, encode_cursor
 
 logger = logging.getLogger(__name__)
@@ -188,24 +189,36 @@ def load_scope_file(path: str, required: bool) -> dict:
     return data
 
 
-def resolve_scope(src: sqlite3.Connection, file_data: dict, jurisdictions=None, regulators=None, exclude=None) -> dict:
-    """Which regulators are mirrored. Flags (when given) replace the file's
-    list of the same kind. No jurisdictions = all of them."""
-    known = {r[0]: (r[1] or "").lower() for r in src.execute("SELECT id, jurisdiction FROM regulators")}
-    juris = [j.lower() for j in (jurisdictions if jurisdictions else file_data.get("jurisdictions") or [])]
-    regs = list(regulators if regulators else file_data.get("regulators") or [])
-    excl = list(exclude if exclude else file_data.get("exclude_regulators") or [])
-    known_j = sorted(set(known.values()) - {""})
-    for kind, values, valid in (("jurisdiction", juris, known_j), ("regulator", regs, sorted(known)),
-                                ("excluded regulator", excl, sorted(known))):
-        bad = sorted(set(values) - set(valid))
-        if bad:
-            raise MirrorError(f"unknown {kind}: {', '.join(bad)}. Known {kind.split()[-1]}s: {', '.join(valid)}")
-    selected = {i for i, j in known.items() if not juris or j in juris} | set(regs)
-    in_scope = selected - set(excl)
-    return {"in_scope": in_scope, "all": set(known), "unrestricted": in_scope == set(known),
-            "settings": {"jurisdictions": sorted(set(juris)), "regulators": sorted(set(regs)),
-                         "exclude_regulators": sorted(set(excl))}}
+def resolve_scope(src: sqlite3.Connection, file_data: dict, taxonomy, jurisdictions=None, regulators=None,
+                  exclude=None, config_path: str = "config/mirror.yaml") -> dict:
+    """Which regulators are mirrored, decided by regradar.selection (the same
+    meaning as collection: a jurisdiction id is its own regulators plus its
+    ancestors', `*` is everything). Flags (when given) replace the file's
+    list of the same kind. No jurisdictions = all. Any unknown id stops the
+    run before anything is touched."""
+    rows = src.execute("SELECT id, jurisdiction FROM regulators").fetchall()
+    regs = [{"id": r[0], "jurisdiction": r[1]} for r in rows]
+
+    def pick(flag_values, key, flag):
+        if flag_values:
+            return [(v, f"the {flag} flag") for v in flag_values]
+        return [(v, f"{config_path}, {key} entry {i}") for i, v in enumerate(file_data.get(key) or [], 1)]
+
+    juris = pick(jurisdictions, "jurisdictions", "--jurisdiction")
+    extra = pick(regulators, "regulators", "--regulator")
+    excl = pick(exclude, "exclude_regulators", "--exclude-regulator")
+    include = (juris + extra) if juris else [("*", "no jurisdictions set: everything")]
+    try:
+        validate(juris + extra, regs, taxonomy)  # an ignored list is still checked
+        chosen = select(regs, taxonomy, include, excl)
+    except SelectionError as e:
+        raise MirrorError(str(e)) from None
+    all_ids = {r["id"] for r in regs}
+    return {"in_scope": set(chosen), "all": all_ids, "unrestricted": set(chosen) == all_ids,
+            "why": {i: [w for _, w in why] for i, why in chosen.items()},
+            "settings": {"jurisdictions": sorted({v.lower() if v != "*" else v for v, _ in juris}),
+                         "regulators": sorted({v for v, _ in extra}),
+                         "exclude_regulators": sorted({v for v, _ in excl})}}
 
 
 def _effective_stream(src: sqlite3.Connection) -> list[tuple]:
@@ -495,7 +508,8 @@ def sync(src: sqlite3.Connection, conn, schema: str, config: dict, scope: dict, 
     else:
         conn.commit()
     detail = {"scope": scope["settings"], "regulators_in_scope": len(in_scope),
-              "newly_enabled": sorted(newly_on), "newly_disabled": sorted(newly_off), "by_regulator": by_reg}
+              "newly_enabled": sorted(newly_on), "newly_disabled": sorted(newly_off), "by_regulator": by_reg,
+              "why": {k: v[0] for k, v in scope["why"].items()}}
     return report, problems, detail
 
 
@@ -512,7 +526,8 @@ def _format_report(report: dict, dry_run: bool, problems: list | None = None, de
                      f"exclude={sc['exclude_regulators']} ({detail['regulators_in_scope']} regulators mirrored)")
         if dry_run or detail["newly_enabled"] or detail["newly_disabled"]:
             for reg, n in sorted(detail["by_regulator"].items()):
-                lines.append(f"  {reg:<28}add {n['add']:>6}  remove {n['remove']:>6}")
+                lines.append(f"  {reg:<28}add {n['add']:>6}  remove {n['remove']:>6}  "
+                             f"{detail['why'].get(reg, 'not selected')}")
     if problems:
         lines.append("the live run would refuse to delete: " + "; ".join(problems)
                      + ". Pass --allow-delete to override.")
@@ -546,6 +561,15 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _taxonomy(path: str):
+    from regradar.taxonomy import Taxonomy, TaxonomyError, load_jurisdictions
+
+    try:
+        return Taxonomy(0, {}, load_jurisdictions(path))
+    except (TaxonomyError, OSError) as e:
+        raise MirrorError(f"cannot read the jurisdiction graph: {e}") from None
+
+
 def run(args: argparse.Namespace) -> tuple[dict, list[str], dict]:
     if not _SCHEMA_RE.match(args.schema):
         raise MirrorError("--schema must be lower-case letters, digits and underscores, starting with a letter or _")
@@ -555,7 +579,8 @@ def run(args: argparse.Namespace) -> tuple[dict, list[str], dict]:
     src = open_source(args.source)
     try:
         file_data = load_scope_file(args.config or "config/mirror.yaml", required=bool(args.config))
-        scope = resolve_scope(src, file_data, args.jurisdiction, args.regulator, args.exclude_regulator)
+        scope = resolve_scope(src, file_data, _taxonomy(args.jurisdictions_path), args.jurisdiction, args.regulator,
+                              args.exclude_regulator, args.config or "config/mirror.yaml")
         config = build_config(args.source, args.taxonomy_path, args.jurisdictions_path,
                               args.activities_path, args.profiles_dir)
         config["scope"] = {**scope["settings"], "mirrored_regulators": sorted(scope["in_scope"]),

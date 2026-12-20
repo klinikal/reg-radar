@@ -89,7 +89,7 @@ version: 1
 defaults:
   schedule: "0 6 * * *"
 modules:
-  - id: eu/*
+  - id: fr
     schedule: "0 6 * * 1"
   - id: fr-amf
     schedule: "0 */4 * * *"
@@ -116,7 +116,7 @@ version: 1
 defaults:
   schedule: "0 6 * * *"
 modules:
-  - id: eu/*
+  - id: fr
     schedule: "0 6 * * 1"
   - id: fr-amf
     schedule: "0 */4 * * *"
@@ -139,7 +139,7 @@ version: 1
 defaults:
   schedule: "0 6 * * *"
 modules:
-  - id: eu/*
+  - id: fr
   - id: us-occ
     schedule: "0 6 * * *"
 """)
@@ -154,7 +154,7 @@ def test_no_cadence_anywhere_is_one_job_on_the_global_schedule(config):
     regulators = _resolve(config, """
 version: 1
 modules:
-  - id: eu/*
+  - id: fr
   - id: us-occ
 """)
     assert all((r.get("module") or {}).get("schedule") is None for r in regulators)
@@ -174,7 +174,7 @@ modules:
 def test_invalid_module_cron_skips_only_that_group(caplog):
     regulators = [
         {"id": "us-occ", "module": {"id": "us-occ", "schedule": "not a cron"}},
-        {"id": "esma", "module": {"id": "eu/*", "schedule": "0 6 * * 1"}},
+        {"id": "esma", "module": {"id": "eu", "schedule": "0 6 * * 1"}},
         {"id": "fr-amf", "module": {"id": "fr-amf", "schedule": None}},
     ]
     with caplog.at_level(logging.ERROR):

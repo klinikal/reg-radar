@@ -30,17 +30,26 @@ writing anything, and writes `config/modules.yaml`.
 **Choose your jurisdictions.** Two separate settings, both about which countries you care
 about:
 
-1. *What is collected.* A fresh install collects **nothing** until you choose
-   (`REGRADAR_COLLECT_ALL=true` in `.env` collects the whole registry instead). `reg-radar
-   setup` is the way to choose; `reg-radar modules list` shows the current list, and
-   `reg-radar modules enable eu/*` or `reg-radar modules disable <id>` changes it later. It
-   is stored in `config/modules.yaml` (yours, gitignored; see `config/modules.example.yaml`).
-2. *What is mirrored to Postgres* (only if you use the mirror). Everything by default; to
-   limit it, copy `config/mirror.example.yaml` to `config/mirror.yaml` and list the
-   jurisdictions. See [Mirror to Postgres](#mirror-to-postgres).
+1. *What is collected.* A fresh install collects **nothing** until you choose, and nothing
+   picks a country for you. `reg-radar setup` asks which countries you operate in;
+   `reg-radar modules list` shows the current selection and why each regulator is in it,
+   `reg-radar modules list --jurisdictions` lists the country ids, and `reg-radar modules
+   enable se gb` or `reg-radar modules disable <id>` changes it later. It is stored in
+   `config/modules.yaml` (yours, gitignored; see `config/modules.example.yaml`).
+2. *What is mirrored to Postgres* (only if you use the mirror). Everything that was collected
+   by default, because that is your own data; to limit it, copy `config/mirror.example.yaml`
+   to `config/mirror.yaml` and list the countries. See [Mirror to Postgres](#mirror-to-postgres).
 
-The two are independent: the mirror can only copy what was collected, and limiting the
-mirror does not stop collection.
+**What a country means, everywhere** (collection, the mirror, the source-health issue scope;
+search already works this way): a country id selects that country's own regulators **plus
+those of its ancestors**, never siblings or descendants. `se` is Sweden's regulators and the
+EU-wide bodies (ESMA, EBA, EIOPA, AMLA), because both apply in Sweden, but not Malta or
+France. `eu` is the EU-wide bodies only. `gb` is the UK's regulators. Several countries: list
+them (`se mt`). `*` is everything, and only ever by asking for it. A misspelt id stops the
+run, names every bad value and suggests the nearest ids; nothing is applied.
+
+The two settings are independent: the mirror can only copy what was collected, and limiting
+the mirror does not stop collection.
 
 Connect an agent (Claude Code shown; any MCP-compatible client works):
 
@@ -99,12 +108,13 @@ named environment variable and is never printed. Table shapes are in
 [`regradar/mirror.sql`](regradar/mirror.sql), which another project can apply as its own
 migration.
 
-By default every regulator is mirrored. To mirror only some (for a small hosted database),
+By default everything that was collected is mirrored (it is your own data). To mirror only some (for a small hosted database),
 copy [`config/mirror.example.yaml`](config/mirror.example.yaml) to `config/mirror.yaml` and
 list the `jurisdictions` (and extra `regulators`, or `exclude_regulators`) to enable, or pass
-`--jurisdiction gb --jurisdiction se`, `--regulator <id>`, `--exclude-regulator <id>` for one
-run (a flag replaces the file's list of the same kind). Switching a jurisdiction on later
-copies its items in full; switching one off deletes its items from the mirror and needs
+`--jurisdiction se --jurisdiction mt`, `--regulator <id>`, `--exclude-regulator <id>` for one
+run (a flag replaces the file's list of the same kind). A country brings its ancestors (`se`
+gives Sweden and the EU-wide bodies), exactly as for collection. Adding a country, or an
+ancestor it newly brings, copies those items in full; switching one off or narrowing deletes its items from the mirror and needs
 `--allow-delete`. An unknown jurisdiction or regulator id is an error that lists the known
 ones. The `regulators` table always lists every regulator, with a `mirrored` flag, and
 `--dry-run` shows items to add and remove per regulator. A real database of about 24,000 items is about 47 MB in Postgres.
