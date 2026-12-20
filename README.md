@@ -27,6 +27,21 @@ docker compose exec collector python -m collector.main --once   # first run
 jurisdictions and regulators, tells you roughly how much a selection will collect before
 writing anything, and writes `config/modules.yaml`.
 
+**Choose your jurisdictions.** Two separate settings, both about which countries you care
+about:
+
+1. *What is collected.* A fresh install collects **nothing** until you choose
+   (`REGRADAR_COLLECT_ALL=true` in `.env` collects the whole registry instead). `reg-radar
+   setup` is the way to choose; `reg-radar modules list` shows the current list, and
+   `reg-radar modules enable eu/*` or `reg-radar modules disable <id>` changes it later. It
+   is stored in `config/modules.yaml` (yours, gitignored; see `config/modules.example.yaml`).
+2. *What is mirrored to Postgres* (only if you use the mirror). Everything by default; to
+   limit it, copy `config/mirror.example.yaml` to `config/mirror.yaml` and list the
+   jurisdictions. See [Mirror to Postgres](#mirror-to-postgres).
+
+The two are independent: the mirror can only copy what was collected, and limiting the
+mirror does not stop collection.
+
 Connect an agent (Claude Code shown; any MCP-compatible client works):
 
 ```bash
