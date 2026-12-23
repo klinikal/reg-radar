@@ -44,7 +44,9 @@ python -m scripts.collect_and_mirror --jurisdictions "gb se" --dry-run   # no ex
 python -m scripts.collect_and_mirror --jurisdictions "gb se"
 ```
 
-The first ever run needs `--allow-empty-state`. Do not run the hosted schedule and a machine at the same time: whichever is second sees newer state and stops with exit 3.
+The first ever run needs `--allow-empty-state`.
+
+**One-off FCA gap fill (#243).** The FCA publications search is behind a Cloudflare challenge, so `scripts/backfill_fca_publications.py` cannot read it; `scripts/backfill_fca_sitemap.py` reaches the same documents through the FCA sitemap (policy and guidance: each page read for its real published time and title; notices and decisions: the PDFs under `/publication/` folders, dated by their sitemap lastmod and stored with `date_inferred`). A URL already held for `uk-fca` under any label is skipped. To run it against the hosted state, start the workflow by hand with `fca_sitemap_backfill_since` (e.g. `2026-10-22`), optionally `fca_sitemap_backfill_until` and `fca_sitemap_backfill_category`: it runs after the collection pass and before the snapshot, shares the run's dry-run, integrity and newer-state rules, and a failure uploads nothing. Run once with `dry_run` first and read the per-label counts in the log; the scheduled run never sets these inputs. The same on a machine: `python -m scripts.collect_and_mirror --jurisdictions gb --fca-sitemap-since 2026-10-22 [--dry-run]`, or the script alone against a copy of the database (`DB_PATH=... python -m scripts.backfill_fca_sitemap --since 2026-10-22 --dry-run`). It needs `gb` (or `uk-fca`) in the selection. Do not run the hosted schedule and a machine at the same time: whichever is second sees newer state and stops with exit 3.
 
 ## How to test
 

@@ -21,6 +21,19 @@ name: collect-and-mirror
         description: "Allow a missing state object (the very first run only)"
         type: boolean
         default: false
+      fca_sitemap_backfill_since:
+        description: "One-off: also fill the FCA gap from its sitemap, from this date (YYYY-MM-DD; empty = off). Needs uk-fca (gb) in the selection. Run with dry_run first"
+        type: string
+        default: ""
+      fca_sitemap_backfill_until:
+        description: "Last date for the sitemap backfill (YYYY-MM-DD; empty = no bound)"
+        type: string
+        default: ""
+      fca_sitemap_backfill_category:
+        description: "Which FCA category the sitemap backfill fills"
+        type: choice
+        options: [all, policy_and_guidance, notices_and_decisions]
+        default: all
 
 # Read-only: nothing here files issues or writes to the repository.
 permissions:
@@ -77,8 +90,15 @@ jobs:
         env:
           DRY_RUN: ${{ inputs.dry_run }}
           ALLOW_EMPTY_STATE: ${{ inputs.allow_empty_state }}
+          FCA_SINCE: ${{ inputs.fca_sitemap_backfill_since }}
+          FCA_UNTIL: ${{ inputs.fca_sitemap_backfill_until }}
+          FCA_CATEGORY: ${{ inputs.fca_sitemap_backfill_category }}
         run: |
           args=()
           if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
           if [ "$ALLOW_EMPTY_STATE" = "true" ]; then args+=(--allow-empty-state); fi
+          if [ -n "$FCA_SINCE" ]; then
+            args+=(--fca-sitemap-since "$FCA_SINCE" --fca-sitemap-category "${FCA_CATEGORY:-all}")
+            if [ -n "$FCA_UNTIL" ]; then args+=(--fca-sitemap-until "$FCA_UNTIL"); fi
+          fi
           python -m scripts.collect_and_mirror "${args[@]}"

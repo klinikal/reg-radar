@@ -5,6 +5,8 @@ machine, which is also the fallback for sources a hosted runner cannot reach.
 
     python -m scripts.collect_and_mirror --jurisdictions "gb se" [--dry-run]
                                          [--allow-empty-state] [--schema radar]
+                                         [--fca-sitemap-since DATE [--fca-sitemap-until DATE]
+                                          [--fca-sitemap-category CATEGORY]]
 
 Each run: check the selection (regradar.selection, so a misspelt country
 fails first, with suggestions) -> download the state and refuse it unless
@@ -325,6 +327,22 @@ def _collect(db_path: str, modules_path: str, work: str) -> None:
             os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
 
 
+def _fca_sitemap_backfill(args, db_path: str, work: str) -> int:
+    """scripts/backfill_fca_sitemap.py against the run's database (see its docstring)."""
+    from scripts import backfill_fca_sitemap as bf
+
+    argv = ["--since", args.fca_sitemap_since, "--category", args.fca_sitemap_category,
+            "--cache-dir", os.path.join(work, "fca-sitemap")]
+    if args.fca_sitemap_until:
+        argv += ["--until", args.fca_sitemap_until]
+    saved = os.environ.get("DB_PATH")
+    os.environ["DB_PATH"] = db_path
+    try:
+        return bf.run(bf.build_parser().parse_args(argv))
+    finally:
+        os.environ.pop("DB_PATH", None) if saved is None else os.environ.__setitem__("DB_PATH", saved)
+
+
 def _runs(db_path: str) -> list[tuple]:
     conn = sqlite3.connect(db_path)
     try:
@@ -424,6 +442,16 @@ def run(args, env=os.environ) -> int:
             return 1
         run_started = runs[-1][1]
 
+        # 3b. optional one-off: fill the FCA gap from the sitemap. After the
+        # collection pass, so the feed's own items are already held and the
+        # backfill skips them by URL. Writes only into this run's database, so
+        # --dry-run still writes nothing outside the runner.
+        if getattr(args, "fca_sitemap_since", ""):
+            code = _fca_sitemap_backfill(args, db_path, work)
+            if code:
+                print("collect-and-mirror: the FCA sitemap backfill failed; state is left as it was.", file=sys.stderr)
+                return 1
+
         # 4. consistent snapshot
         snap = os.path.join(work, "snapshot.db")
         snapshot(db_path, snap)
@@ -500,6 +528,10 @@ def main(argv=None) -> int:
     p.add_argument("--allow-empty-state", action="store_true", help="Allow a missing state object (first run)")
     p.add_argument("--blocked-warn-runs", type=int, default=BLOCKED_WARN_RUNS,
                    help="Report sources blocked for more than this many consecutive runs")
+    p.add_argument("--fca-sitemap-since", default="", metavar="YYYY-MM-DD",
+                   help="Also fill the FCA gap from the sitemap, from this date (scripts/backfill_fca_sitemap.py); off by default")
+    p.add_argument("--fca-sitemap-until", default="", metavar="YYYY-MM-DD", help="Last date for --fca-sitemap-since (default: no bound)")
+    p.add_argument("--fca-sitemap-category", default="all", choices=["policy_and_guidance", "notices_and_decisions", "all"])
     p.add_argument("--gate", action="store_true", help="Print whether the workflow is configured to run, then exit 0")
     args = p.parse_args(argv)
     if args.gate:
