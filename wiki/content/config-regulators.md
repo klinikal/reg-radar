@@ -30,7 +30,7 @@ Each source has a `type` (`rss`/`atom`, `scrape`, `page_watch`, `sitemap`, `json
 
 Any source can optionally carry `staleness` (`warn_days`/`error_days`, checked by `scripts/source_health.py`, defaults warn at 90 / error at 365), `backfill` (`supported` bool; no block means `supported: false`; when `true`, `method` is `script`, `paged_api`, or `none`, plus a `note` that becomes the operator-facing reason when `supported: false`), and `volume_estimate` (`first_run`, optional `per_week`, and a required `as_of` date so a stale estimate is visible).
 
-Spot-checked against `gb.yaml` (FCA: rss news/warnings feeds plus two scrape sources for notices/decisions and policy/guidance, both with `backfill` and `volume_estimate` blocks) and `eu.yaml` (ESMA, AMLA, EBA, EIOPA entries): both files match the template's documented shape, with the one addition noted above (`warnings_url`).
+Spot-checked against `gb.yaml` (FCA: rss news/warnings and policy/guidance publications feeds, a notices/decisions scrape, and the policy/guidance scrape (switched off since 2026-12-23, Cloudflare-blocked), both scrapes with `backfill` and `volume_estimate` blocks) and `eu.yaml` (ESMA, AMLA, EBA, EIOPA entries): both files match the template's documented shape, with the one addition noted above (`warnings_url`).
 
 ## Inputs
 

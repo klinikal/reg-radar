@@ -119,6 +119,15 @@
 #         as_of: 2026-09-10         # required whenever a figure is given -
 #                                   # it is what makes a stale estimate visible
 #
+#       # rss/atom only, optional: keep only entries whose link contains one
+#       # of url_patterns, then drop any containing one of exclude_url_patterns
+#       # (exclude wins). Prefer a wide include plus a short exclude of types
+#       # actually seen, so an unknown type is kept, not silently lost.
+#       # Omit both to keep every entry.
+#       # rss:
+#       #   url_patterns: ["/publications/"]
+#       #   exclude_url_patterns: ["/publications/corporate-documents/"]
+#
 #     # --- scrape: CSS-selector listing page ------------------------------
 #     - type: scrape
 #       url: "https://example-authority.example/publications"
