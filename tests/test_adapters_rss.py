@@ -110,3 +110,15 @@ def test_parse_entry_language_tag_overrides():
     </channel></rss>"""
     docs = RssAdapter().parse(rss, {"label": "all_news"}, "esma")
     assert docs[0].language == "de"
+
+
+def test_url_patterns_keep_matching_drop_others_and_unusable_links():
+    rss = """<?xml version="1.0"?><rss version="2.0"><channel>
+      <item><title>PS</title><link>https://x.example/publications/policy-statements/ps1</link></item>
+      <item><title>Stats</title><link>https://x.example/data/stats</link></item>
+      <item><title>Bare</title><link>https://x.example/</link></item>
+    </channel></rss>"""
+    cfg = {"label": "f", "url": "https://x.example/rss.xml",
+           "rss": {"url_patterns": ["/publications/policy-statements/"]}}
+    assert [d.title for d in RssAdapter().parse(rss, cfg, "r")] == ["PS"]
+    assert len(RssAdapter().parse(rss, {"label": "f", "url": "https://x.example/rss.xml"}, "r")) == 3

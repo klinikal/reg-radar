@@ -38,6 +38,10 @@ class RssAdapter(SourceAdapter):
         return content
 
     def parse(self, content: bytes | str, source_cfg: dict, regulator_id: str) -> list[RawDocument]:
+        # Optional filter: `rss: {url_patterns: ["/a/", "/b/"]}` keeps only
+        # entries whose resolved link contains at least one of the substrings
+        # (the sitemap adapter's `url_pattern`, as a list). Absent = keep all.
+        url_patterns = (source_cfg.get("rss") or {}).get("url_patterns") or []
         feed = feedparser.parse(content)
         docs = []
         for entry in feed.entries:
@@ -53,6 +57,8 @@ class RssAdapter(SourceAdapter):
             # stored under its relative link isn't re-inserted as a
             # duplicate once resolution starts.
             url = urljoin(source_cfg.get("url", ""), link)
+            if url_patterns and not any(p in url for p in url_patterns):
+                continue
 
             published_at = None
             date_inferred = False

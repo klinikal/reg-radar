@@ -119,6 +119,12 @@
 #         as_of: 2026-09-10         # required whenever a figure is given -
 #                                   # it is what makes a stale estimate visible
 #
+#       # rss/atom only, optional: keep only entries whose link contains one
+#       # of these substrings (a feed that mixes types, e.g. statistics with
+#       # policy). Omit to keep every entry.
+#       # rss:
+#       #   url_patterns: ["/publications/policy-statements/", "/publications/consultation-papers/"]
+#
 #     # --- scrape: CSS-selector listing page ------------------------------
 #     - type: scrape
 #       url: "https://example-authority.example/publications"

@@ -2,6 +2,10 @@
 
 All notable changes to reg-radar are documented here, grouped by day. Entries are outcome-focused (what changed and why it matters), not a commit-by-commit log — see `git log` for full detail.
 
+## 2026-12-23
+
+**FCA policy and guidance is collected from the FCA's publications feed again** (#241) — the search page the old `policy_and_guidance` scrape read now answers every fetch with a Cloudflare challenge, so nothing had been collected for weeks. A new `uk-fca/policy_and_guidance_feed` source reads `https://www.fca.org.uk/publications/rss.xml` (the 20 newest publications, about three weeks) and keeps policy statements, consultation papers, finalised guidance, guidance consultations, good and poor practice, calls for input, discussion papers and feedback statements, dropping statistics, corporate documents and research. The old scrape stays in `gb.yaml`, switched off with `enabled: false` and a dated note, so you can turn it back on. RSS sources gain an optional `rss: {url_patterns: [...]}` filter on the link. Notices and decisions have no feed (none appeared in the publications feed) and are unchanged. Older items the feed no longer holds need the backfill script.
+
 ## 2026-12-20
 
 **The collect-and-mirror workflow's first step no longer needs installed packages** — its configuration check runs before dependencies are installed, and importing the script pulled in a third-party module, so the first real run failed at once. Found on the first run on a hosted runner; a test now runs the check with the standard library only.
