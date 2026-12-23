@@ -8,7 +8,7 @@
   enabled: true
   cloudflare_protected: false
   warnings_url: https://www.fca.org.uk/news/warnings
-  notes: "UK regulator, not MiCA/EEA. /news and /news/warnings have feeds, and since 2026-12-23 so does /publications/rss.xml (the 20 newest publications, about three weeks; filtered to policy and guidance types by the policy_and_guidance_feed source). No feed was found for notices and decisions: the publications feed carried none of them in its 20 items (checked 2026-12-23). The two scrape sources below (policy_and_guidance now switched off, see its note) use the site's own category filter format (?category=..., NOT ?np_category= - that parameter is silently ignored and returns unfiltered results, confirmed by testing). Historic backfill (~5,980 notices/decisions + ~3,743 policy/guidance docs) is NOT run automatically - see scripts/backfill_fca_publications.py, run manually and deliberately."
+  notes: "UK regulator, not MiCA/EEA. /news and /news/warnings have feeds, and since 2026-12-23 so does /publications/rss.xml (the 20 newest publications, about three weeks; filtered to everything under /publications/ except corporate documents by the policy_and_guidance_feed source). Notices and decisions are still blocked (Cloudflare) and no feed was found for them: the publications feed carried none of them in its 20 items (checked 2026-12-23). The two scrape sources below (policy_and_guidance now switched off, see its note) use the site's own category filter format (?category=..., NOT ?np_category= - that parameter is silently ignored and returns unfiltered results, confirmed by testing). Historic backfill (~5,980 notices/decisions + ~3,743 policy/guidance docs) is NOT run automatically - see scripts/backfill_fca_publications.py, run manually and deliberately."
   sources:
   - type: rss
     url: https://www.fca.org.uk/news/rss.xml
@@ -27,23 +27,21 @@
     preferred_language: en
     labels: {}
     # Added 2026-12-23 (#241) to replace the blocked policy_and_guidance scrape
-    # below. Keeps policy and guidance types by link path; statistics (/data/),
-    # corporate documents and external research are dropped. The feed holds only
-    # about three weeks; older items need the backfill script.
+    # below. The filter is deliberately wide: it keeps everything under
+    # /publications/ and drops only what has been seen and is not wanted, so a
+    # publication type nobody has listed is kept rather than silently lost.
+    # /data/ statistics fall out by themselves; corporate documents are excluded.
+    # The feed holds only about 20 items (about three weeks): a collector outage
+    # longer than that loses items, and older ones need the backfill script.
     rss:
-      # ASSUMPTION: calls-for-input, discussion-papers, feedback-statements
-      # follow the same /publications/<type>/ scheme as the types seen in the
-      # feed. Verify before ship. Dear CEO letters sit under
-      # /publications/correspondence/ with other letters, so are not matched.
       url_patterns:
-        - /publications/calls-for-input/
-        - /publications/consultation-papers/
-        - /publications/discussion-papers/
-        - /publications/feedback-statements/
-        - /publications/finalised-guidance/
-        - /publications/guidance-consultations/
-        - /publications/good-and-poor-practice/
-        - /publications/policy-statements/
+        - /publications/
+      exclude_url_patterns:
+        - /publications/corporate-documents/
+    backfill:
+      supported: false
+      method: none
+      note: "the feed holds only the 20 newest publications (about three weeks); the older archive is reached by scripts/backfill_fca_publications.py --category policy_and_guidance, which reads the search pages that Cloudflare currently blocks"
   - type: scrape
     url: "https://www.fca.org.uk/publications/search-results?p_search_term=&category=notices%20and%20decisions-decision%20notices%2Cnotices%20and%20decisions-libor%20notices%2Cnotices%20and%20decisions-final%20notices%2Cnotices%20and%20decisions-warning%20notices%2Cnotices%20and%20decisions-supervisory%20notices%2Cnotices%20and%20decisions-cancellation%20notices%2Cnotices%20and%20decisions-requirement%20notices%2Cnotices%20and%20decisions-temporary%20product%20interventions%2Cnotices%20and%20decisions-undertakings%2Cnotices%20and%20decisions-waivers%20and%20crr%20notices"
     label: notices_and_decisions
