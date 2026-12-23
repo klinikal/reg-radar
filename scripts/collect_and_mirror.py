@@ -382,6 +382,14 @@ def summarise(db_path: str, run_started: str | None, mirror_text: str, state_byt
 def run(args, env=os.environ) -> int:
     from regradar import mirror
 
+    if getattr(args, "fca_sitemap_since", ""):   # before anything is downloaded
+        from scripts.backfill_fca_sitemap import validate_window
+        problem = validate_window(args.fca_sitemap_since, getattr(args, "fca_sitemap_until", ""),
+                                  getattr(args, "fca_sitemap_category", "all"))
+        if problem:
+            print(f"collect-and-mirror: FCA sitemap backfill: {problem}.", file=sys.stderr)
+            return 2
+
     store = None
     if env.get("STATE_URL"):
         store = StateStore(env["STATE_URL"], env.get("STATE_TOKEN", ""), write_method=env.get("STATE_WRITE_METHOD"))
@@ -405,6 +413,10 @@ def run(args, env=os.environ) -> int:
             print(f"collect-and-mirror: {e}", file=sys.stderr)
             return 1
         print(f"Selection {entries}: {len(selected)} regulator(s).")
+        if getattr(args, "fca_sitemap_since", "") and not any(r.get("id") == "uk-fca" for r in selected):
+            print("collect-and-mirror: the FCA sitemap backfill needs uk-fca in the selection (add gb to "
+                  "COLLECT_JURISDICTIONS); refusing before any download.", file=sys.stderr)
+            return 1
 
         # 2. restore state
         db_path = os.path.join(work, STATE_NAME)

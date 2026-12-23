@@ -476,7 +476,7 @@ def test_fca_sitemap_backfill_runs_after_collection_and_a_failure_uploads_nothin
     m, env = fake
     order, codes = [], iter([0, 1])
     monkeypatch.setattr(cam, "_fca_sitemap_backfill", lambda a, db, work: (order.append((a.fca_sitemap_since, db)), next(codes))[1])
-    args = _args("radar", "allow_empty_state")
+    args = _args("radar", "allow_empty_state", jurisdictions="gb")
     args.fca_sitemap_since = "2026-10-23"
     assert cam.run(args, env) == 0 and len(order) == 1 and stub.objects     # ran once, state uploaded
     stub.objects.clear()
@@ -491,3 +491,15 @@ def test_fca_sitemap_backfill_passes_its_inputs_and_uses_the_run_database(monkey
     assert cam._fca_sitemap_backfill(ns, "/x/state.db", str(tmp_path)) == 0
     assert (seen["db"], seen["args"].since, seen["args"].until, seen["args"].category) == ("/x/state.db", "2026-10-23", "2026-11-30", "policy_and_guidance")
     assert os.environ.get("DB_PATH") != "/x/state.db"                        # restored
+
+
+def test_bad_backfill_inputs_and_missing_uk_fca_refuse_before_any_download(fake, stub, monkeypatch, capsys):
+    m, env = fake
+    bad = _args("radar", "allow_empty_state")
+    bad.fca_sitemap_since, bad.fca_sitemap_until, bad.fca_sitemap_category = "2026-13-01", "", "all"
+    assert cam.run(bad, env) == 2 and stub.requests == []
+    assert "not a YYYY-MM-DD" in capsys.readouterr().err
+    no_fca = _args("radar", "allow_empty_state")   # selection "se": no uk-fca
+    no_fca.fca_sitemap_since, no_fca.fca_sitemap_until, no_fca.fca_sitemap_category = "2026-10-23", "", "all"
+    assert cam.run(no_fca, env) == 1 and stub.requests == []
+    assert "needs uk-fca" in capsys.readouterr().err

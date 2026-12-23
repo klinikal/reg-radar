@@ -43,13 +43,18 @@ import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+import re
+from urllib.parse import quote, unquote, urlsplit
 from xml.etree import ElementTree
 
 from bs4 import BeautifulSoup
 
 from collector.adapters.base import RawDocument
-from collector.adapters.http import DEFAULT_USER_AGENT, fetch_bytes
+import httpx
+
+from collector.adapters.http import (
+    DEFAULT_USER_AGENT, BlockedFetchError, _raise_if_blocked, fetch_bytes, make_ssrf_check,
+)
 from collector.adapters.sitemap import SitemapAdapter
 from collector.main import _apply_rule_labels, _apply_source_label_defaults, load_regulators
 from collector.pipeline import process_raw_documents
@@ -76,9 +81,64 @@ _NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
 
 
 def _normalise(url: str) -> str:
-    """Compare URLs on host and path only: case, query, fragment and a trailing slash do not matter."""
+    """Compare URLs on host and path only: case, query, fragment, a trailing slash, a leading
+    `www.` and percent-encoding (encoded and decoded forms are equal) do not matter."""
     p = urlsplit(url.strip())
-    return f"{p.netloc.lower()}{p.path.rstrip('/')}".lower()
+    host = p.netloc.lower().removeprefix("www.")
+    return f"{host}{quote(unquote(p.path.rstrip('/')).lower())}"
+
+
+class PageGone(Exception):
+    """The page answered 404 or 410: skipped and listed, not a failure."""
+
+
+def get_page(url: str, user_agent: str = DEFAULT_USER_AGENT, timeout: int = 30, retries: int = 3) -> str:
+    """One publication page. A block signature raises BlockedFetchError, 404/410 raises PageGone,
+    anything else is retried `retries` times and then raised."""
+    last = None
+    for _ in range(retries):
+        try:
+            with httpx.Client(headers={"User-Agent": user_agent}, timeout=timeout, follow_redirects=True,
+                              event_hooks={"request": [make_ssrf_check()]}) as client:
+                resp = client.get(url)
+                _raise_if_blocked(url, resp)
+                if resp.status_code in (404, 410):
+                    raise PageGone(url)
+                resp.raise_for_status()
+                return resp.text
+        except (BlockedFetchError, PageGone):
+            raise
+        except Exception as e:   # network error or a 5xx: retry, then give up
+            last = e
+    raise RuntimeError(str(last))
+
+
+def validate_window(since: str, until: str, category: str) -> str | None:
+    """None if the inputs are usable, else a one-line reason."""
+    try:
+        s = date.fromisoformat(since)
+    except ValueError:
+        return f"since {since!r} is not a YYYY-MM-DD date"
+    if until:
+        try:
+            u = date.fromisoformat(until)
+        except ValueError:
+            return f"until {until!r} is not a YYYY-MM-DD date"
+        if u < s:
+            return f"until {until} is before since {since}"
+    if category not in [*CATEGORIES, "all"]:
+        return f"category {category!r} is not one of {', '.join([*CATEGORIES, 'all'])}"
+    return None
+
+
+# HEURISTIC, not a fact: a notice's only date is the sitemap lastmod, so an old file that was merely
+# re-touched looks new. A filename carrying a year 2000-2025 (e.g. academy-pro-limited-2023.pdf) is
+# taken as an old file and skipped. A genuinely new notice about an old matter is lost; see the wiki.
+_OLD_YEAR = re.compile(r"(?<!\d)(20[01]\d|202[0-5])(?!\d)")
+
+
+def has_old_year(url: str) -> bool:
+    return bool(_OLD_YEAR.search(urlsplit(url).path.rsplit("/", 1)[-1]))
 
 
 def held_urls(db_path: str, regulator_id: str = REGULATOR_ID) -> set[str]:
@@ -154,6 +214,12 @@ class Plan:
     undated_fallback: int = 0
     out_of_window: int = 0
     capped: bool = False
+    no_lastmod: int = 0
+    gone: list[str] = field(default_factory=list)
+    blocked: bool = False
+    aborted: bool = False
+    old_year: int = 0
+    folders: dict = field(default_factory=dict)   # notices: folder -> [count, first, last]
     errors: list[str] = field(default_factory=list)
 
 
@@ -163,14 +229,18 @@ def plan_policy(entries, held, feed_cfg, since, until, fetch_page, delay, max_pa
     exclude = rss.get("exclude_url_patterns") or []
     plan = Plan()
     seen = set()
+    consecutive = 0
     # oldest lastmod first: those are the likeliest to have been published in the window, so a --max-pages cap samples them
-    for e in sorted((x for x in entries if x.published_at), key=lambda x: x.published_at):
+    for e in sorted(entries, key=lambda x: x.published_at or datetime.min.replace(tzinfo=timezone.utc)):
         path = urlsplit(e.url).path   # a path prefix, not a substring: /sites/default/files/cy/publications/... is not one
         if include and not any(path.startswith(p) for p in include):
             continue
         if any(path.startswith(p) for p in exclude):
             continue
-        if e.published_at is None or e.published_at.astimezone(timezone.utc).date() < since:
+        if e.published_at is None:
+            plan.no_lastmod += 1
+            continue
+        if e.published_at.astimezone(timezone.utc).date() < since:
             continue   # lastmod is never earlier than publication, so an older lastmod cannot be in the window
         key = _normalise(e.url)
         if key in held or key in seen:
@@ -193,8 +263,20 @@ def plan_policy(entries, held, feed_cfg, since, until, fetch_page, delay, max_pa
         plan.fetched += 1
         try:
             html = fetch_page(e.url)
-        except Exception as ex:   # one bad page must not lose the rest
+            consecutive = 0
+        except BlockedFetchError as ex:   # a challenge will not clear by itself: stop at once
+            plan.blocked = True
+            plan.errors.append(f"{e.url}: blocked ({ex})")
+            break
+        except PageGone:
+            plan.gone.append(e.url)
+            continue
+        except Exception as ex:
+            consecutive += 1
             plan.errors.append(f"{e.url}: {ex}")
+            if consecutive >= 3:
+                plan.aborted = True
+                break
             continue
         title, published = parse_page(html or "")
         if published is None:
@@ -216,7 +298,11 @@ def plan_notices(entries, held, since, until) -> Plan:
     plan = Plan()
     seen = set()
     for e in entries:
-        if not any(f"/publication/{f}/" in e.url for f in NOTICE_FOLDERS) or e.published_at is None:
+        folder = next((f for f in NOTICE_FOLDERS if f"/publication/{f}/" in e.url), None)
+        if folder is None:
+            continue
+        if e.published_at is None:
+            plan.no_lastmod += 1
             continue
         key = _normalise(e.url)
         if key in held or key in seen:
@@ -227,8 +313,14 @@ def plan_notices(entries, held, since, until) -> Plan:
         if not _in_window(e.published_at, since, until):
             plan.out_of_window += 1
             continue
+        if has_old_year(e.url):   # heuristic, see _OLD_YEAR
+            plan.old_year += 1
+            continue
         e.date_inferred = True
         plan.docs.append(e)
+        f = plan.folders.setdefault(folder, [0, e.published_at, e.published_at])
+        f[0] += 1
+        f[1], f[2] = min(f[1], e.published_at), max(f[2], e.published_at)
     return plan
 
 
@@ -239,7 +331,10 @@ def summarise(label: str, plan: Plan) -> str:
     cap = " (capped: not every candidate was fetched)" if plan.capped else ""
     return (f"{label}: {len(plan.docs)} to insert (dates {span}); {plan.candidates} candidates{extra}, "
             f"{plan.skipped_held} already held, {plan.out_of_window} outside the window, "
-            f"{plan.undated_fallback} dated by lastmod for want of a published time, {len(plan.errors)} errors{cap}")
+            f"{plan.undated_fallback} dated by lastmod for want of a published time, {plan.no_lastmod} with no lastmod "
+            f"(ignored), {len(plan.gone)} pages gone (404/410, skipped), {plan.old_year} notices skipped for an "
+            f"old year in the filename (heuristic), {len(plan.errors)} errors{cap}"
+            + "".join(f"\n  {k}: {n} notices, {a.date()} to {z.date()}" for k, (n, a, z) in sorted(plan.folders.items())))
 
 
 def _load_config():
@@ -257,12 +352,13 @@ def _load_config():
     return sources, taxonomy, rules
 
 
-def run(args, fetch=fetch_bytes, sources=None, taxonomy=None, rules=None) -> int:
+def run(args, fetch=fetch_bytes, sources=None, taxonomy=None, rules=None, fetch_page=None) -> int:
+    problem = validate_window(args.since, args.until or "", args.category)
+    if problem:
+        print(f"backfill_fca_sitemap: {problem}", file=sys.stderr)
+        return 2
     since = date.fromisoformat(args.since)
     until = date.fromisoformat(args.until) if args.until else None
-    if until and until < since:
-        print("--until is before --since", file=sys.stderr)
-        return 2
     if sources is None:
         sources, taxonomy, rules = _load_config()
     user_agent = os.getenv("USER_AGENT", DEFAULT_USER_AGENT)
@@ -271,11 +367,8 @@ def run(args, fetch=fetch_bytes, sources=None, taxonomy=None, rules=None) -> int
     entries = sitemap_entries(args.sitemap, Path(args.cache_dir) if args.cache_dir else None, fetch)
     logger.info("Sitemap: %d URLs; %d uk-fca URLs already held", len(entries), len(held))
 
-    def fetch_page(url):
-        data = fetch(url, user_agent, 30, 3)
-        if data is None:
-            raise RuntimeError("fetch failed")
-        return data.decode("utf-8", errors="replace")
+    if fetch_page is None:
+        fetch_page = lambda url: get_page(url, user_agent)
 
     labels = CATEGORIES if args.category == "all" else [args.category]
     failed = False
@@ -288,6 +381,9 @@ def run(args, fetch=fetch_bytes, sources=None, taxonomy=None, rules=None) -> int
         for err in plan.errors:
             print(f"  error: {err}", file=sys.stderr)
         failed |= bool(plan.errors)
+        if plan.blocked or plan.aborted:
+            print(f"{label}: stopped early ({'blocked' if plan.blocked else '3 failures in a row'}); nothing inserted", file=sys.stderr)
+            continue
         if args.dry_run:
             for d in sorted(plan.docs, key=lambda d: d.published_at)[: args.show]:
                 print(f"  {d.published_at.date()} {d.url}")
@@ -305,9 +401,8 @@ def run(args, fetch=fetch_bytes, sources=None, taxonomy=None, rules=None) -> int
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--from-sitemap", action="store_true", help="Accepted for clarity; this script only reads the sitemap")
-    p.add_argument("--since", required=True, help="First date to keep, YYYY-MM-DD")
-    p.add_argument("--until", default=None, help="Last date to keep, YYYY-MM-DD (default: no upper bound)")
+    p.add_argument("--since", required=True, help="First date to keep, YYYY-MM-DD (UTC calendar date)")
+    p.add_argument("--until", default=None, help="Last date to keep, YYYY-MM-DD, UTC calendar date, inclusive (default: no upper bound)")
     p.add_argument("--category", choices=[*CATEGORIES, "all"], default="all")
     p.add_argument("--dry-run", action="store_true", help="Print what would be inserted; write nothing")
     p.add_argument("--max-pages", type=int, default=None, help="Cap page fetches (testing); unset fetches every candidate")

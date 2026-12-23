@@ -22,6 +22,13 @@ def _fetch(url, *_a, **_k):
     return page.read_bytes() if page.exists() else None
 
 
+def _page(url):
+    data = _fetch(url)
+    if data is None:
+        raise bf.PageGone(url)
+    return data.decode()
+
+
 def _hold(engine, url, label):
     when = datetime(2026, 11, 10, tzinfo=timezone.utc)
     insert_item(engine, Item(
@@ -35,10 +42,10 @@ def config():
     return bf._load_config()
 
 
-def _run(tmp_path, monkeypatch, config, *argv):
+def _run(tmp_path, monkeypatch, config, *argv, fetch_page=None):
     monkeypatch.setenv("DB_PATH", str(tmp_path / "t.db"))
     args = bf.build_parser().parse_args(["--since", "2026-11-01", "--until", "2026-11-30", "--delay", "0", *argv])
-    return bf.run(args, fetch=_fetch, sources=config[0], taxonomy=config[1], rules=config[2])
+    return bf.run(args, fetch=_fetch, sources=config[0], taxonomy=config[1], rules=config[2], fetch_page=fetch_page or _page)
 
 
 def _items(tmp_path):
@@ -67,7 +74,7 @@ def test_policy_window_edges_other_label_pdf_and_missing_time(tmp_path, monkeypa
 def test_pdf_under_publications_is_dated_by_lastmod(tmp_path, monkeypatch, config):
     args = bf.build_parser().parse_args(["--since", "2026-12-02", "--until", "2026-12-02", "--delay", "0", "--category", "policy_and_guidance"])
     monkeypatch.setenv("DB_PATH", str(tmp_path / "t.db"))
-    assert bf.run(args, fetch=_fetch, sources=config[0], taxonomy=config[1], rules=config[2]) == 0
+    assert bf.run(args, fetch=_fetch, sources=config[0], taxonomy=config[1], rules=config[2], fetch_page=_page) == 0
     got = {u.rsplit("/", 1)[-1]: inferred for u, _l, _p, inferred in _items(tmp_path)}
     assert got["some-notes.pdf"] == 1   # no page fetched: lastmod, inferred
 
@@ -92,6 +99,9 @@ def test_dedup_by_url_across_labels(tmp_path):
     _hold(engine, f"{S}/publications/x/Held/", "policy_and_guidance")   # different case and trailing slash
     held = bf.held_urls(str(tmp_path / "t.db"))
     assert bf._normalise(f"{S}/publications/x/held?utm=1") in held
+    assert bf._normalise("https://fca.org.uk/publications/x/held") in held          # bare host = www
+    assert bf._normalise(f"{S}/publications/x/h%65ld") in held                       # encoded = decoded
+    assert bf._normalise(f"{S}/publications/a%20b") == bf._normalise(f"{S}/publications/a b")
 
 
 def test_dry_run_writes_nothing(tmp_path, monkeypatch, config, capsys):
@@ -112,3 +122,42 @@ def test_parse_page_meta():
     title, published = bf.parse_page(html)
     assert title == "Gaming trading: how apps" and published == datetime(2022, 11, 16, 14, 17, 11, tzinfo=timezone.utc)
     assert bf.parse_page("<html></html>") == (None, None)
+
+
+def test_bad_dates_and_category_are_refused_with_one_line(capsys):
+    assert bf.validate_window("2026-13-01", "", "all") and bf.validate_window("2026-11-30", "2026-11-01", "all")
+    assert bf.validate_window("2026-11-01", "", "nope") and bf.validate_window("2026-11-01", "2026-11-30", "all") is None
+
+
+def test_a_block_stops_the_page_loop(tmp_path, monkeypatch, config):
+    calls = []
+
+    def blocked(url):
+        calls.append(url)
+        raise bf.BlockedFetchError("challenge")
+    assert _run(tmp_path, monkeypatch, config, "--category", "policy_and_guidance", fetch_page=blocked) == 1
+    assert len(calls) == 1 and not (tmp_path / "t.db").exists()      # stopped at once, nothing inserted
+
+
+def test_404_is_skipped_and_listed_but_three_failures_in_a_row_stop(tmp_path, monkeypatch, config, capsys):
+    def gone(url):
+        raise bf.PageGone(url)
+    assert _run(tmp_path, monkeypatch, config, "--dry-run", "--category", "policy_and_guidance", fetch_page=gone) == 0
+    assert "pages gone (404/410, skipped)" in capsys.readouterr().out and not capsys.readouterr().err
+    calls = []
+
+    def flaky(url):
+        calls.append(url)
+        raise RuntimeError("500")
+    assert _run(tmp_path, monkeypatch, config, "--dry-run", "--category", "policy_and_guidance", fetch_page=flaky) == 1
+    assert len(calls) == 3
+
+
+def test_old_year_notices_are_skipped_and_folders_reported(tmp_path, monkeypatch, config, capsys):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "t.db"))
+    args = bf.build_parser().parse_args(["--since", "2026-10-22", "--category", "notices_and_decisions", "--dry-run"])
+    assert bf.run(args, fetch=_fetch, sources=config[0], taxonomy=config[1], rules=config[2]) == 0
+    out = capsys.readouterr().out
+    assert "1 notices skipped for an old year" in out and "final-notices: 2 notices" in out
+    assert bf.has_old_year(f"{S}/publication/final-notices/academy-pro-limited-2023.pdf")
+    assert not bf.has_old_year(f"{S}/publication/final-notices/acme-ltd-2026.pdf")
